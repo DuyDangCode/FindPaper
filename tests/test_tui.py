@@ -409,3 +409,96 @@ def test_tui_find_similar_excludes_source_filters_folder_and_exits_on_type(tmp_p
             assert app._similar_doc_id is None
 
     asyncio.run(_run())
+
+
+def test_tui_spam_folder_cycle_does_not_crash(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            list_view = app.query_one("#results-list", ListView)
+            list_view.focus()
+            await pilot.pause()
+
+            await pilot.press(*(["f"] * 25))
+            await pilot.pause(0.25)
+
+            assert app.is_running
+            assert len(list_view.children) > 0
+
+    asyncio.run(_run())
+
+
+def test_tui_settings_modal_keyboard_only_navigation_and_save(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#results-list", ListView).focus()
+            await pilot.press("s")
+            await pilot.pause(0.1)
+
+            screen = app.screen
+            lang_select = screen.query_one("#ui-language", Select)
+            provider_select = screen.query_one("#llm-provider", Select)
+            assert lang_select.has_focus
+
+            # Pressing down on collapsed Select moves to next field without opening dropdown
+            await pilot.press("down")
+            await pilot.pause()
+            assert not lang_select.expanded
+            assert lang_select.value == "en"
+            assert provider_select.has_focus
+
+            # Pressing up returns to ui-language; Enter opens dropdown to choose vi
+            await pilot.press("up")
+            await pilot.pause()
+            assert lang_select.has_focus
+            await pilot.press("enter", "down", "enter")
+            await pilot.pause()
+            assert lang_select.value == "vi"
+
+            # Move to provider with down, open with Enter, select gemini
+            await pilot.press("down")
+            await pilot.pause()
+            await pilot.press("enter", "down", "enter")
+            await pilot.pause()
+            assert provider_select.value == "gemini"
+
+            # Ctrl+J twice -> llm-model -> llm-rerank Switch, toggle off with Space
+            await pilot.press("ctrl+j")
+            await pilot.pause()
+            await pilot.press("ctrl+j")
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+
+            # Save via Ctrl+S without touching mouse
+            await pilot.press("ctrl+s")
+            await pilot.pause(0.1)
+
+            assert app.config.ui.language == "vi"
+            assert app.config.llm.provider == "gemini"
+            assert app.config.llm.rerank_enabled is False
+            reloaded = load_config(cfg.paths.config_path)
+            assert reloaded.ui.language == "vi"
+            assert reloaded.llm.provider == "gemini"
+            assert reloaded.llm.rerank_enabled is False
+
+    asyncio.run(_run())

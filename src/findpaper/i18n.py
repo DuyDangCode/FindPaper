@@ -361,6 +361,16 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     # TUI Settings Modal
     "tui.settings.title": {"en": "FindPaper Settings", "vi": "Cài đặt FindPaper"},
+    "tui.settings.hint": {
+        "en": (
+            "[dim]Tab / Ctrl+J/K: Move · Enter / Space: Open or Toggle · "
+            "Ctrl+S: Save · Esc: Close[/dim]"
+        ),
+        "vi": (
+            "[dim]Tab / Ctrl+J/K: Di chuyển · Enter / Space: Mở hoặc Bật/Tắt · "
+            "Ctrl+S: Lưu · Esc: Đóng[/dim]"
+        ),
+    },
     "tui.settings.sec_ui": {"en": "Interface", "vi": "Giao diện"},
     "tui.settings.language": {"en": "Language", "vi": "Ngôn ngữ"},
     "tui.settings.sec_llm": {"en": "Optional LLM", "vi": "Optional LLM"},

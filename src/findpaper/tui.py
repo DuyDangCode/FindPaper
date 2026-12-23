@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import (
     Button,
     Footer,
@@ -23,6 +25,7 @@ from textual.widgets import (
     Static,
     Switch,
 )
+from textual.worker import get_current_worker
 
 from findpaper.config import (
     SUGGESTED_LLM_MODELS,
@@ -150,12 +153,22 @@ def _model_hint_text(provider: str, lang: str) -> str:
     return tr(lang, "tui.settings.model_hint", models=escape(", ".join(suggestions)))
 
 
+class _EnterSelect(Select[str]):
+    """Select dropdown that opens only on Enter/Space so Up/Down navigate fields."""
+
+    BINDINGS = [
+        Binding("enter,space", "show_overlay", "Show menu", show=False),
+    ]
+
+
 class SettingsModal(ModalScreen[AppConfig | None]):
     """Centered modal screen for editing and saving FindPaper settings."""
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("ctrl+s", "save", "Save"),
+        Binding("ctrl+s", "save", "Save", priority=True),
+        Binding("ctrl+j", "next_field", "Next Field", show=False, priority=True),
+        Binding("ctrl+k", "prev_field", "Prev Field", show=False, priority=True),
     ]
 
     CSS = """
@@ -174,10 +187,22 @@ class SettingsModal(ModalScreen[AppConfig | None]):
     #settings-title {
         text-style: bold;
         color: $accent;
+        margin-bottom: 0;
+    }
+    #settings-hint {
         margin-bottom: 1;
+        height: auto;
     }
     #settings-scroll {
         height: 1fr;
+    }
+    #settings-scroll Select:focus,
+    #settings-scroll Input:focus,
+    #settings-scroll Switch:focus {
+        border: tall $accent;
+    }
+    #settings-actions Button:focus {
+        text-style: bold reverse;
     }
     .settings-section {
         text-style: bold;
@@ -220,10 +245,11 @@ class SettingsModal(ModalScreen[AppConfig | None]):
         lang = cfg.ui.language
         with Vertical(id="settings-dialog"):
             yield Static(tr(lang, "tui.settings.title"), id="settings-title")
+            yield Static(tr(lang, "tui.settings.hint"), id="settings-hint", markup=True)
             with VerticalScroll(id="settings-scroll"):
                 yield Static(tr(lang, "tui.settings.sec_ui"), classes="settings-section")
                 yield Static(tr(lang, "tui.settings.language"), classes="settings-label")
-                yield Select(
+                yield _EnterSelect(
                     _LANGUAGE_OPTIONS,
                     value=cfg.ui.language,
                     allow_blank=False,
@@ -232,7 +258,7 @@ class SettingsModal(ModalScreen[AppConfig | None]):
 
                 yield Static(tr(lang, "tui.settings.sec_llm"), classes="settings-section")
                 yield Static(tr(lang, "tui.settings.provider"), classes="settings-label")
-                yield Select(
+                yield _EnterSelect(
                     _PROVIDER_OPTIONS,
                     value=cfg.llm.provider,
                     allow_blank=False,
@@ -277,6 +303,64 @@ class SettingsModal(ModalScreen[AppConfig | None]):
                 yield Button(tr(lang, "tui.settings.btn_cancel"), id="btn-cancel")
                 yield Button(tr(lang, "tui.settings.btn_reset"), id="btn-reset")
                 yield Button(tr(lang, "tui.settings.btn_save"), id="btn-save", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#settings-scroll", VerticalScroll).can_focus = False
+        self.query_one("#ui-language", Select).focus()
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        event.widget.scroll_visible(animate=False)
+
+    def _focused_select(self) -> Select[str] | None:
+        focused = self.focused
+        if focused is None:
+            return None
+        for ancestor in focused.ancestors_with_self:
+            if isinstance(ancestor, Select):
+                return ancestor
+        return None
+
+    def _focused_select_expanded(self) -> bool:
+        select = self._focused_select()
+        return select is not None and select.expanded
+
+    def action_next_field(self) -> None:
+        if not self._focused_select_expanded():
+            self.focus_next()
+
+    def action_prev_field(self) -> None:
+        if not self._focused_select_expanded():
+            self.focus_previous()
+
+    def on_key(self, event: events.Key) -> None:
+        if self._focused_select_expanded():
+            return
+        focused = self.focused
+        if event.key == "down":
+            self.focus_next()
+            event.prevent_default()
+            event.stop()
+            return
+        if event.key == "up":
+            self.focus_previous()
+            event.prevent_default()
+            event.stop()
+            return
+        if not isinstance(focused, Input):
+            if event.key == "j":
+                self.focus_next()
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key == "k":
+                self.focus_previous()
+                event.prevent_default()
+                event.stop()
+                return
+
+        if isinstance(focused, Switch) and event.key == "enter":
+            focused.toggle()
+            event.prevent_default()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id != "llm-provider" or not isinstance(event.value, str):
@@ -474,6 +558,8 @@ class FindPaperApp(App[None]):
         self._last_semantic_query = ""
         self._last_filtered_out = 0
         self._similar_doc_id: int | None = None
+        self._filter_timer: Timer | None = None
+        self._search_lock = threading.Lock()
 
     def _t(self, key: str, **kwargs: object) -> str:
         return tr(self.config.ui.language, key, **kwargs)
@@ -561,9 +647,10 @@ class FindPaperApp(App[None]):
         empty_preview: str | None = None,
     ) -> None:
         list_view = self.query_one("#results-list", ListView)
-        list_view.clear()
-        for item in items:
-            list_view.append(item)
+        with self.batch_update():
+            list_view.clear()
+            if items:
+                list_view.extend(items)
 
         self._update_meta(meta_prefix)
         preview = self.query_one("#preview-content", Static)
@@ -608,6 +695,9 @@ class FindPaperApp(App[None]):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "search-input":
             return
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+            self._filter_timer = None
         self._semantic_active = False
         self._similar_doc_id = None
         self._last_filtered_out = 0
@@ -635,6 +725,9 @@ class FindPaperApp(App[None]):
             self._semantic_active = False
             self._load_browse_or_name_results("")
             return
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+            self._filter_timer = None
         self._semantic_active = True
         self._similar_doc_id = None
         self._last_semantic_query = query
@@ -648,25 +741,33 @@ class FindPaperApp(App[None]):
         folder_id: int | None,
         use_threshold: bool,
     ) -> None:
-        try:
-            with Database(self.config.paths.db_path) as db:
-                searcher = HybridSearcher(
-                    db,
-                    self.config,
-                    embedder=self._embedder,
-                    reranker=self._reranker,
-                    model_manager=self._model_manager,
-                )
-                response = searcher.search(
-                    query,
-                    folder_id=folder_id,
-                    top_k=20,
-                    use_threshold=use_threshold,
-                )
-        except ModelLoadError as exc:
-            self.call_from_thread(self._on_semantic_search_error, str(exc))
+        worker = get_current_worker()
+        if worker.is_cancelled:
             return
-        self.call_from_thread(self._apply_semantic_response, response)
+        try:
+            with self._search_lock:
+                if worker.is_cancelled:
+                    return
+                with Database(self.config.paths.db_path) as db:
+                    searcher = HybridSearcher(
+                        db,
+                        self.config,
+                        embedder=self._embedder,
+                        reranker=self._reranker,
+                        model_manager=self._model_manager,
+                    )
+                    response = searcher.search(
+                        query,
+                        folder_id=folder_id,
+                        top_k=20,
+                        use_threshold=use_threshold,
+                    )
+        except Exception as exc:
+            if not worker.is_cancelled:
+                self.call_from_thread(self._on_semantic_search_error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.call_from_thread(self._apply_semantic_response, response)
 
     def _on_semantic_search_error(self, message: str) -> None:
         self._update_meta(self._t("tui.onnx_error_meta"))
@@ -705,23 +806,31 @@ class FindPaperApp(App[None]):
 
     @work(thread=True, exclusive=True, group="semantic_search")
     def _similar_search_worker(self, doc_id: int, folder_id: int | None) -> None:
-        try:
-            with Database(self.config.paths.db_path) as db:
-                searcher = HybridSearcher(
-                    db,
-                    self.config,
-                    embedder=self._embedder,
-                    model_manager=self._model_manager,
-                )
-                response = searcher.find_similar(
-                    doc_id,
-                    folder_id=folder_id,
-                    top_k=20,
-                )
-        except (ModelLoadError, ValueError) as exc:
-            self.call_from_thread(self._on_semantic_search_error, str(exc))
+        worker = get_current_worker()
+        if worker.is_cancelled:
             return
-        self.call_from_thread(self._apply_similar_response, response)
+        try:
+            with self._search_lock:
+                if worker.is_cancelled:
+                    return
+                with Database(self.config.paths.db_path) as db:
+                    searcher = HybridSearcher(
+                        db,
+                        self.config,
+                        embedder=self._embedder,
+                        model_manager=self._model_manager,
+                    )
+                    response = searcher.find_similar(
+                        doc_id,
+                        folder_id=folder_id,
+                        top_k=20,
+                    )
+        except Exception as exc:
+            if not worker.is_cancelled:
+                self.call_from_thread(self._on_semantic_search_error, str(exc))
+            return
+        if not worker.is_cancelled:
+            self.call_from_thread(self._apply_similar_response, response)
 
     def _apply_similar_response(self, response: SimilarResponse) -> None:
         if response.source_doc_id != self._similar_doc_id:
@@ -869,17 +978,27 @@ class FindPaperApp(App[None]):
         self.query_one("#right-pane", VerticalScroll).focus()
 
     def action_pane_left(self) -> None:
+        if isinstance(self.screen, SettingsModal):
+            return
         if self.query_one("#right-pane", VerticalScroll).has_focus:
             self.query_one("#results-list", ListView).focus()
 
     def action_pane_right(self) -> None:
+        if isinstance(self.screen, SettingsModal):
+            return
         self.query_one("#right-pane", VerticalScroll).focus()
 
     def action_pane_down(self) -> None:
+        if isinstance(self.screen, SettingsModal):
+            self.screen.action_next_field()
+            return
         if self.query_one("#search-input", Input).has_focus:
             self.query_one("#results-list", ListView).focus()
 
     def action_pane_up(self) -> None:
+        if isinstance(self.screen, SettingsModal):
+            self.screen.action_prev_field()
+            return
         if self.query_one("#results-list", ListView).has_focus:
             self.query_one("#search-input", Input).focus()
 
@@ -921,10 +1040,16 @@ class FindPaperApp(App[None]):
     def action_cursor_up(self) -> None:
         self.action_nav_up()
 
-    def action_toggle_threshold(self) -> None:
-        self._use_threshold = not self._use_threshold
-        if self._semantic_active and self._last_semantic_query:
-            self._update_meta(self._t("tui.threshold_updating"))
+    def _schedule_filter_refresh(self, *, delay: float = 0.12) -> None:
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+        self._filter_timer = self.set_timer(delay, self._apply_filter_refresh)
+
+    def _apply_filter_refresh(self) -> None:
+        self._filter_timer = None
+        if self._similar_doc_id is not None:
+            self._similar_search_worker(self._similar_doc_id, self.active_folder_id)
+        elif self._semantic_active and self._last_semantic_query:
             self._semantic_search_worker(
                 self._last_semantic_query,
                 self.active_folder_id,
@@ -933,6 +1058,11 @@ class FindPaperApp(App[None]):
         else:
             query = self.query_one("#search-input", Input).value
             self._load_browse_or_name_results(query)
+
+    def action_toggle_threshold(self) -> None:
+        self._use_threshold = not self._use_threshold
+        self._update_meta(self._t("tui.threshold_updating"))
+        self._schedule_filter_refresh()
 
     def action_find_similar(self) -> None:
         list_view = self.query_one("#results-list", ListView)
@@ -957,19 +1087,8 @@ class FindPaperApp(App[None]):
         else:
             self._active_folder_index = None
 
-        if self._similar_doc_id is not None:
-            self._update_meta(self._t("tui.folder_updating"))
-            self._similar_search_worker(self._similar_doc_id, self.active_folder_id)
-        elif self._semantic_active and self._last_semantic_query:
-            self._update_meta(self._t("tui.folder_updating"))
-            self._semantic_search_worker(
-                self._last_semantic_query,
-                self.active_folder_id,
-                self._use_threshold,
-            )
-        else:
-            query = self.query_one("#search-input", Input).value
-            self._load_browse_or_name_results(query)
+        self._update_meta(self._t("tui.folder_updating"))
+        self._schedule_filter_refresh()
 
     def action_trigger_sync(self) -> None:
         self._set_status(self._t("tui.sync_checking"))
