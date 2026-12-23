@@ -135,7 +135,7 @@ Mouse tracking is disabled by default so the TUI stays 100% keyboard-driven (and
 | `j` / `k` (or `↓` / `↑`) | Move through results (left pane) or scroll preview (right pane) |
 | `g` / `G` | Jump to top / bottom of results or preview |
 | `h` / `l` | Focus left results pane / right preview pane |
-| `Ctrl+J` / `Ctrl+K` (or `Ctrl+H` / `Ctrl+L`) | Switch focus between left and right panes from anywhere |
+| `Ctrl+1` / `Ctrl+2` (or `Ctrl+H` / `Ctrl+L`) | Focus left panel / right preview panel from anywhere |
 | `Enter` | Run semantic search (in input) / Open selected PDF via `xdg-open` (in list) |
 | `t` | Toggle `score_threshold` filtering on/off |
 | `f` | Cycle watched-folder filter |

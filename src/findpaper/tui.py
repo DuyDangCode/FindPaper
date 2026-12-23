@@ -38,7 +38,7 @@ from findpaper.enricher import enrich_pending_documents
 from findpaper.i18n import tr
 from findpaper.models import EmbeddingModel, ModelLoadError, ModelManager, RerankerModel
 from findpaper.opener import OpenPdfError, open_pdf
-from findpaper.search import HybridSearcher, SearchResponse
+from findpaper.search import HybridSearcher, SearchResponse, SimilarResponse
 from findpaper.sync import SyncLockError, acquire_sync_lock, run_fast_sync, sync_folders
 
 
@@ -385,19 +385,28 @@ class FindPaperApp(App[None]):
     }
     #left-pane {
         width: 46%;
-        border-right: solid $primary-darken-2;
+        border: round $primary-darken-2;
+        border-title-align: left;
         padding: 0 1;
+    }
+    #left-pane:focus-within {
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
     }
     #right-pane {
         width: 54%;
+        border: round $primary-darken-2;
+        border-title-align: left;
         padding: 1 2;
-        border: solid transparent;
     }
     #right-pane:focus {
-        border: solid $accent;
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
     }
     #search-input {
-        margin: 1 0 0 0;
+        margin: 0;
     }
     #results-meta {
         height: 1;
@@ -406,10 +415,6 @@ class FindPaperApp(App[None]):
     }
     #results-list {
         height: 1fr;
-        border: solid transparent;
-    }
-    #results-list:focus {
-        border: solid $accent;
     }
     #status-bar {
         height: 1;
@@ -429,9 +434,10 @@ class FindPaperApp(App[None]):
         Binding("G", "nav_bottom", "Bottom", show=False),
         Binding("ctrl+h", "focus_left_pane", "Left", show=False, priority=True),
         Binding("ctrl+l", "focus_right_pane", "Right", show=False, priority=True),
-        Binding("ctrl+j", "toggle_pane", "Switch Pane", show=False, priority=True),
-        Binding("ctrl+k", "toggle_pane", "Switch Pane", show=False, priority=True),
+        Binding("ctrl+1", "focus_left_pane", "Panel 1", show=False, priority=True),
+        Binding("ctrl+2", "focus_right_pane", "Panel 2", show=False, priority=True),
         Binding("t", "toggle_threshold", "Threshold"),
+        Binding("m", "find_similar", "Similar"),
         Binding("f", "cycle_folder", "Folder"),
         Binding("r", "trigger_sync", "Sync"),
         Binding("s", "open_settings", "Settings"),
@@ -467,6 +473,7 @@ class FindPaperApp(App[None]):
         self._semantic_active = False
         self._last_semantic_query = ""
         self._last_filtered_out = 0
+        self._similar_doc_id: int | None = None
 
     def _t(self, key: str, **kwargs: object) -> str:
         return tr(self.config.ui.language, key, **kwargs)
@@ -506,6 +513,7 @@ class FindPaperApp(App[None]):
 
     def on_mount(self) -> None:
         self.query_one("#right-pane", VerticalScroll).can_focus = True
+        self._update_pane_titles()
         self._reload_folders()
         self._load_browse_or_name_results("")
         self.query_one("#search-input", Input).focus()
@@ -516,6 +524,10 @@ class FindPaperApp(App[None]):
             self._background_sync_worker()
         elif self._enable_background_enrich and self.config.llm.is_enabled:
             self._background_enrich_worker()
+
+    def _update_pane_titles(self) -> None:
+        self.query_one("#left-pane", Vertical).border_title = self._t("tui.pane_left")
+        self.query_one("#right-pane", VerticalScroll).border_title = self._t("tui.pane_right")
 
     def _reload_folders(self) -> None:
         with Database(self.config.paths.db_path) as db:
@@ -597,6 +609,7 @@ class FindPaperApp(App[None]):
         if event.input.id != "search-input":
             return
         self._semantic_active = False
+        self._similar_doc_id = None
         self._last_filtered_out = 0
         self._load_browse_or_name_results(event.value)
 
@@ -617,6 +630,7 @@ class FindPaperApp(App[None]):
             self._load_browse_or_name_results("")
             return
         self._semantic_active = True
+        self._similar_doc_id = None
         self._last_semantic_query = query
         self._update_meta(self._t("tui.searching"))
         self._semantic_search_worker(query, self.active_folder_id, self._use_threshold)
@@ -680,6 +694,54 @@ class FindPaperApp(App[None]):
         if response.llm_reranked:
             meta_prefix += " · LLM"
         self._populate_results(items, meta_prefix=meta_prefix, empty_preview=empty_msg)
+        if items:
+            self.query_one("#results-list", ListView).focus()
+
+    @work(thread=True, exclusive=True, group="semantic_search")
+    def _similar_search_worker(self, doc_id: int, folder_id: int | None) -> None:
+        try:
+            with Database(self.config.paths.db_path) as db:
+                searcher = HybridSearcher(
+                    db,
+                    self.config,
+                    embedder=self._embedder,
+                    model_manager=self._model_manager,
+                )
+                response = searcher.find_similar(
+                    doc_id,
+                    folder_id=folder_id,
+                    top_k=20,
+                )
+        except (ModelLoadError, ValueError) as exc:
+            self.call_from_thread(self._on_semantic_search_error, str(exc))
+            return
+        self.call_from_thread(self._apply_similar_response, response)
+
+    def _apply_similar_response(self, response: SimilarResponse) -> None:
+        if response.source_doc_id != self._similar_doc_id:
+            return
+        lang = self.config.ui.language
+        items = [
+            ResultItem(hit.document, match_source="semantic", score=hit.score, lang=lang)
+            for hit in response.matches
+        ]
+        short_source = response.source_label
+        if len(short_source) > 28:
+            short_source = short_source[:27].rstrip() + "…"
+
+        meta_prefix = self._t(
+            "tui.similar_meta",
+            source=escape(short_source),
+            count=len(items),
+            ms=response.elapsed_ms,
+        )
+        empty_msg = (
+            self._t("tui.similar_empty", source=escape(response.source_label))
+            if not items
+            else None
+        )
+        self._populate_results(items, meta_prefix=meta_prefix, empty_preview=empty_msg)
+        self._set_status(self._t("tui.similar_status", source=response.source_label))
         if items:
             self.query_one("#results-list", ListView).focus()
 
@@ -779,7 +841,9 @@ class FindPaperApp(App[None]):
 
     def _refresh_after_sync(self) -> None:
         self._reload_folders()
-        if self._semantic_active and self._last_semantic_query:
+        if self._similar_doc_id is not None:
+            self._similar_search_worker(self._similar_doc_id, self.active_folder_id)
+        elif self._semantic_active and self._last_semantic_query:
             self._semantic_search_worker(
                 self._last_semantic_query,
                 self.active_folder_id,
@@ -797,13 +861,6 @@ class FindPaperApp(App[None]):
 
     def action_focus_right_pane(self) -> None:
         self.query_one("#right-pane", VerticalScroll).focus()
-
-    def action_toggle_pane(self) -> None:
-        right_pane = self.query_one("#right-pane", VerticalScroll)
-        if right_pane.has_focus:
-            self.query_one("#results-list", ListView).focus()
-        else:
-            right_pane.focus()
 
     def action_nav_down(self) -> None:
         right_pane = self.query_one("#right-pane", VerticalScroll)
@@ -856,6 +913,18 @@ class FindPaperApp(App[None]):
             query = self.query_one("#search-input", Input).value
             self._load_browse_or_name_results(query)
 
+    def action_find_similar(self) -> None:
+        list_view = self.query_one("#results-list", ListView)
+        item = list_view.highlighted_child
+        if not isinstance(item, ResultItem):
+            self._set_status(self._t("tui.similar_no_selection"))
+            return
+        self._similar_doc_id = item.doc.id
+        self._semantic_active = False
+        self._last_filtered_out = 0
+        self._update_meta(self._t("tui.similar_searching"))
+        self._similar_search_worker(item.doc.id, self.active_folder_id)
+
     def action_cycle_folder(self) -> None:
         if not self._folders:
             self._active_folder_index = None
@@ -867,7 +936,10 @@ class FindPaperApp(App[None]):
         else:
             self._active_folder_index = None
 
-        if self._semantic_active and self._last_semantic_query:
+        if self._similar_doc_id is not None:
+            self._update_meta(self._t("tui.folder_updating"))
+            self._similar_search_worker(self._similar_doc_id, self.active_folder_id)
+        elif self._semantic_active and self._last_semantic_query:
             self._update_meta(self._t("tui.folder_updating"))
             self._semantic_search_worker(
                 self._last_semantic_query,
@@ -889,6 +961,7 @@ class FindPaperApp(App[None]):
         if new_config is None:
             return
         self.config = new_config
+        self._update_pane_titles()
         self.query_one("#search-input", Input).placeholder = self._t("tui.search_placeholder")
         self._set_status(self._t("tui.settings_saved", path=new_config.paths.config_path))
         self._refresh_after_sync()

@@ -586,6 +586,90 @@ def search_command(
     _console.print(footer)
 
 
+@app.command("similar")
+def similar_command(
+    target: Annotated[
+        str,
+        typer.Argument(help="Document ID, filename/title query, or path to a PDF file."),
+    ],
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            "-f",
+            help="Filter results to a folder by ID or path.",
+        ),
+    ] = None,
+    top: Annotated[
+        int,
+        typer.Option(
+            "--top",
+            "-k",
+            min=1,
+            help="Maximum number of similar results to display.",
+        ),
+    ] = 10,
+) -> None:
+    """Find papers semantically similar to an indexed document or external PDF."""
+    config = _load_config_or_exit()
+    lang = config.ui.language
+    model_manager = _create_model_manager(config)
+
+    with Database(config.paths.db_path) as db:
+        folder_id: int | None = None
+        if folder is not None:
+            try:
+                folder_id = _resolve_folder_id(db, folder)
+            except FolderNotFoundError as exc:
+                _err_console.print(f"[red]✗[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+        searcher = HybridSearcher(db, config, model_manager=model_manager)
+        try:
+            candidate_path = Path(target).expanduser()
+            cleaned = target.strip()
+            if candidate_path.is_file():
+                response = searcher.find_similar_to_pdf(
+                    candidate_path,
+                    folder_id=folder_id,
+                    top_k=top,
+                )
+            elif cleaned.isdigit() and (doc := db.get_document_by_id(int(cleaned))) is not None:
+                response = searcher.find_similar(doc.id, folder_id=folder_id, top_k=top)
+            else:
+                matches = db.search_documents_by_name(cleaned, limit=1) if cleaned else []
+                if not matches:
+                    _err_console.print(
+                        f"[red]✗[/red] {tr(lang, 'cli.similar.not_found', target=target)}"
+                    )
+                    raise typer.Exit(code=1)
+                response = searcher.find_similar(
+                    matches[0].document.id,
+                    folder_id=folder_id,
+                    top_k=top,
+                )
+        except (ModelLoadError, ValueError) as exc:
+            _err_console.print(f"[red]✗[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        indexed_docs = db.get_status_summary(config.paths.config_path).indexed_docs
+
+    if response.matches:
+        _render_search_group(
+            tr(lang, "cli.similar.group", source=response.source_label),
+            response.matches,
+            show_score=True,
+            lang=lang,
+        )
+    elif indexed_docs == 0:
+        _console.print(tr(lang, "cli.search.empty_index"))
+    else:
+        _console.print(tr(lang, "cli.similar.no_results", source=response.source_label))
+
+    elapsed_str = _format_duration_ms(response.elapsed_ms)
+    _console.print(f"[dim]{tr(lang, 'cli.search.elapsed', elapsed=elapsed_str)}[/dim]")
+
+
 @app.command("enrich")
 def enrich_command(
     folder: Annotated[

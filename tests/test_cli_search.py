@@ -229,3 +229,60 @@ def test_cli_search_model_load_error(
     assert res.exit_code == 1
     assert "Offline model missing" in res.output
     assert "--name-only" in res.output
+
+
+def test_cli_similar_by_id_name_external_pdf_and_missing(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_mgr = _FakeModelManager()
+    monkeypatch.setattr(cli_module, "_create_model_manager", lambda _cfg: fake_mgr)
+
+    papers = isolated_env / "papers"
+    papers.mkdir()
+    _write_pdf(
+        papers / "neural_base.pdf",
+        "Neural Base\nAbstract: Neural transformer architecture for NLP.",
+    )
+    _write_pdf(
+        papers / "neural_fast.pdf",
+        "Neural Fast\nAbstract: Fast transformer attention layers for NLP.",
+    )
+    _write_pdf(
+        papers / "graph_notes.pdf",
+        "Graph Theory\nAbstract: Spectral graph clustering and eigenvalues.",
+    )
+    ext_pdf = isolated_env / "incoming_graph.pdf"
+    _write_pdf(
+        ext_pdf,
+        "Incoming Graph Paper\nAbstract: Graph neural networks and spectral graph theory.",
+    )
+
+    assert runner.invoke(app, ["add", str(papers)]).exit_code == 0
+    assert runner.invoke(app, ["sync"]).exit_code == 0
+
+    from findpaper.db import Database
+
+    with Database(AppPaths.from_env().db_path) as db:
+        neural_base_doc = db.get_document_by_path((papers / "neural_base.pdf").resolve())
+        assert neural_base_doc is not None
+        neural_base_id = neural_base_doc.id
+
+    by_id = runner.invoke(app, ["similar", str(neural_base_id)])
+    assert by_id.exit_code == 0
+    assert "Similar to:" in by_id.stdout
+    assert "neural_base.pdf" not in by_id.stdout
+    assert "neural_fast.pdf" in by_id.stdout
+
+    by_name = runner.invoke(app, ["similar", "neural_base"])
+    assert by_name.exit_code == 0
+    assert "neural_fast.pdf" in by_name.stdout
+    assert "neural_base.pdf" not in by_name.stdout
+
+    by_ext = runner.invoke(app, ["similar", str(ext_pdf)])
+    assert by_ext.exit_code == 0
+    assert "graph_notes.pdf" in by_ext.stdout
+
+    missing = runner.invoke(app, ["similar", "does_not_exist_xyz"])
+    assert missing.exit_code == 1
+    assert "Could not find a matching document" in missing.output

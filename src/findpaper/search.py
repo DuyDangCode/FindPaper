@@ -5,10 +5,14 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+import numpy as np
 
 from findpaper.config import AppConfig
 from findpaper.db import Database, DocumentRecord, DocumentSectionRecord
+from findpaper.extractor import extract_pdf
 from findpaper.llm_reranker import LLMReranker
 from findpaper.models import EmbeddingModel, ModelManager, RerankerModel
 from findpaper.vector_store import FaissVectorStore
@@ -16,6 +20,15 @@ from findpaper.vector_store import FaissVectorStore
 MatchSource = Literal["name", "semantic"]
 
 DEFAULT_MAX_RERANK_PASSAGE_CHARS = 1600
+
+_SIMILAR_SECTION_WEIGHTS: dict[str, float] = {
+    "abstract": 1.5,
+    "llm_enrichment": 1.3,
+    "fallback_head": 1.2,
+    "title_meta": 1.0,
+    "conclusion": 1.0,
+    "fallback_tail": 0.8,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +53,32 @@ class SearchResponse:
     @property
     def is_empty(self) -> bool:
         return not self.name_matches and not self.semantic_matches
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarResponse:
+    source_label: str
+    source_doc_id: int | None
+    matches: tuple[SearchHit, ...]
+    elapsed_ms: float = 0.0
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.matches
+
+
+def _combine_weighted_vectors(
+    vectors: Sequence[np.ndarray],
+    weights: Sequence[float],
+) -> np.ndarray:
+    """Compute the L2-normalized weighted sum of float32 embedding vectors."""
+    combined = np.zeros_like(np.asarray(vectors[0], dtype=np.float32))
+    for vec, weight in zip(vectors, weights, strict=True):
+        combined += np.asarray(vec, dtype=np.float32) * float(weight)
+    norm = float(np.linalg.norm(combined))
+    if norm > 1e-12:
+        combined = combined / norm
+    return np.ascontiguousarray(combined, dtype=np.float32)
 
 
 def rrf_fuse(
@@ -315,4 +354,173 @@ class HybridSearcher:
             elapsed_ms=(time.perf_counter() - start) * 1000.0,
             llm_reranked=llm_reranked,
             llm_fallback_reason=llm_fallback_reason,
+        )
+
+    def _search_similar_by_vector(
+        self,
+        query_vec: np.ndarray,
+        *,
+        exclude_doc_id: int | None,
+        folder_id: int | None,
+        top_k: int,
+    ) -> tuple[SearchHit, ...]:
+        vector_store = self._get_vector_store()
+        if vector_store.ntotal == 0 or top_k <= 0:
+            return ()
+
+        allowed_ids: set[int] | None = None
+        if folder_id is not None:
+            allowed_ids = set(self.db.list_section_ids_by_folder(folder_id))
+            if not allowed_ids:
+                return ()
+
+        fetch_k = min(vector_store.ntotal, max(top_k * 6, 60))
+        vec_hits = vector_store.search(query_vec, top_k=fetch_k, allowed_ids=allowed_ids)
+        if not vec_hits:
+            return ()
+
+        sec_map = self.db.get_sections_by_ids([vh.section_id for vh in vec_hits])
+        best_by_doc: dict[int, tuple[float, str]] = {}
+        for vh in vec_hits:
+            sec = sec_map.get(vh.section_id)
+            if sec is None:
+                continue
+            if exclude_doc_id is not None and sec.document_id == exclude_doc_id:
+                continue
+            prev = best_by_doc.get(sec.document_id)
+            if prev is None or vh.score > prev[0]:
+                best_by_doc[sec.document_id] = (float(vh.score), sec.section_type)
+
+        if not best_by_doc:
+            return ()
+
+        docs_by_id = self.db.get_documents_by_ids(list(best_by_doc))
+        ranked: list[SearchHit] = []
+        for doc_id, (score, section_type) in best_by_doc.items():
+            doc = docs_by_id.get(doc_id)
+            if doc is None or doc.index_status != "indexed":
+                continue
+            ranked.append(
+                SearchHit(
+                    document=doc,
+                    score=score,
+                    match_source="semantic",
+                    matched_section_type=section_type,
+                )
+            )
+        ranked.sort(key=lambda hit: (-hit.score, hit.document.file_name.lower()))
+        return tuple(ranked[:top_k])
+
+    def find_similar(
+        self,
+        doc_id: int,
+        *,
+        folder_id: int | None = None,
+        top_k: int = 10,
+    ) -> SimilarResponse:
+        """Find papers most similar to an indexed document using stored FAISS vectors."""
+        start = time.perf_counter()
+        doc = self.db.get_document_by_id(doc_id)
+        if doc is None:
+            raise ValueError(f"Document not found: {doc_id}")
+
+        source_label = doc.title or doc.file_name
+        vector_store = self._get_vector_store()
+        if vector_store.ntotal == 0 or top_k <= 0:
+            return SimilarResponse(
+                source_label=source_label,
+                source_doc_id=doc_id,
+                matches=(),
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        sections = self.db.get_document_sections(doc_id)
+        vec_map = vector_store.get_vectors([s.id for s in sections])
+        vectors: list[np.ndarray] = []
+        weights: list[float] = []
+        for sec in sections:
+            vec = vec_map.get(sec.id)
+            if vec is not None:
+                vectors.append(vec)
+                weights.append(_SIMILAR_SECTION_WEIGHTS.get(sec.section_type, 1.0))
+
+        if not vectors:
+            indexable = [
+                s for s in sections if s.section_type != "middle_filtered" and s.content.strip()
+            ]
+            if not indexable:
+                return SimilarResponse(
+                    source_label=source_label,
+                    source_doc_id=doc_id,
+                    matches=(),
+                    elapsed_ms=(time.perf_counter() - start) * 1000.0,
+                )
+            encoded = self._get_embedder().encode_passages([s.content for s in indexable])
+            vectors = [encoded[i] for i in range(len(indexable))]
+            weights = [
+                _SIMILAR_SECTION_WEIGHTS.get(s.section_type, 1.0) for s in indexable
+            ]
+
+        query_vec = _combine_weighted_vectors(vectors, weights)
+        matches = self._search_similar_by_vector(
+            query_vec,
+            exclude_doc_id=doc_id,
+            folder_id=folder_id,
+            top_k=top_k,
+        )
+        return SimilarResponse(
+            source_label=source_label,
+            source_doc_id=doc_id,
+            matches=matches,
+            elapsed_ms=(time.perf_counter() - start) * 1000.0,
+        )
+
+    def find_similar_to_pdf(
+        self,
+        pdf_path: Path,
+        *,
+        folder_id: int | None = None,
+        top_k: int = 10,
+    ) -> SimilarResponse:
+        """Find indexed papers similar to a given PDF file path (indexed or external)."""
+        start = time.perf_counter()
+        resolved = pdf_path.expanduser().resolve()
+        existing = self.db.get_document_by_path(resolved)
+        if existing is not None and existing.index_status == "indexed":
+            return self.find_similar(existing.id, folder_id=folder_id, top_k=top_k)
+
+        result = extract_pdf(
+            resolved,
+            max_pages=self.config.indexing.max_pages,
+            max_file_size_mb=self.config.indexing.max_file_size_mb,
+        )
+        if result.status != "ok":
+            raise ValueError(
+                result.error_message
+                or result.skip_reason
+                or result.error_reason
+                or f"Failed to extract PDF: {resolved}"
+            )
+
+        indexable = [
+            s for s in result.sections if s.section_type != "middle_filtered" and s.content.strip()
+        ]
+        if not indexable:
+            raise ValueError(f"No extractable text sections in PDF: {resolved}")
+
+        encoded = self._get_embedder().encode_passages([s.content for s in indexable])
+        vectors = [encoded[i] for i in range(len(indexable))]
+        weights = [_SIMILAR_SECTION_WEIGHTS.get(s.section_type, 1.0) for s in indexable]
+        query_vec = _combine_weighted_vectors(vectors, weights)
+        matches = self._search_similar_by_vector(
+            query_vec,
+            exclude_doc_id=None,
+            folder_id=folder_id,
+            top_k=top_k,
+        )
+        return SimilarResponse(
+            source_label=result.title or resolved.name,
+            source_doc_id=None,
+            matches=matches,
+            elapsed_ms=(time.perf_counter() - start) * 1000.0,
         )

@@ -136,3 +136,28 @@ def test_sync_with_db_incremental_and_skips_when_up_to_date(tmp_path: Path) -> N
         assert stats3.removed_count == 2
         assert stats3.total_vectors == 0
         assert len(embedder.passage_calls) == 1
+
+
+def test_get_vectors_reconstructs_and_ignores_missing(tmp_path: Path) -> None:
+    faiss_path = tmp_path / "vectors.faiss"
+    store = FaissVectorStore.load_or_create(faiss_path, dim=4)
+    assert store.get_vectors([1, 2]) == {}
+
+    vecs = np.array(
+        [
+            [3.0, 4.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    store.upsert_sections([10, 20], vecs)
+    store.save()
+
+    reloaded = FaissVectorStore.load_or_create(faiss_path, dim=4)
+    got = reloaded.get_vectors([10, 20, 999, 10])
+    assert set(got) == {10, 20}
+    np.testing.assert_allclose(got[10], np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(got[20], np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), atol=1e-5)
+
+    reloaded.remove_ids([10])
+    assert set(reloaded.get_vectors([10, 20])) == {20}

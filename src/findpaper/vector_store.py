@@ -90,6 +90,19 @@ class FaissVectorStore:
         id_arr = faiss.vector_to_array(self._index.id_map)
         return {int(val) for val in id_arr}
 
+    def get_vectors(self, section_ids: Sequence[int]) -> dict[int, np.ndarray]:
+        """Reconstruct stored float32 vectors for the given SQLite section IDs."""
+        if not section_ids or self._index.ntotal == 0:
+            return {}
+        present = self.existing_ids()
+        result: dict[int, np.ndarray] = {}
+        for raw_sid in section_ids:
+            sid = int(raw_sid)
+            if sid in result or sid not in present:
+                continue
+            result[sid] = np.asarray(self._index.reconstruct(sid), dtype=np.float32)
+        return result
+
     def remove_ids(self, section_ids: Sequence[int]) -> int:
         """Remove the given section IDs from the index if present."""
         if not section_ids or self._index.ntotal == 0:

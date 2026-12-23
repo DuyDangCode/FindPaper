@@ -248,3 +248,136 @@ def test_name_match_ranking_tiers(tmp_path: Path) -> None:
             id_sub,
             id_tok,
         ]
+
+
+def test_find_similar_uses_faiss_without_models_and_filters_folder(tmp_path: Path) -> None:
+    cfg = _build_config(tmp_path, threshold=0.95)  # High threshold must not hide similar hits
+    f1_dir = tmp_path / "f1"
+    f2_dir = tmp_path / "f2"
+    f1_dir.mkdir()
+    f2_dir.mkdir()
+
+    with Database(cfg.paths.db_path) as db:
+        f1 = db.add_folder(f1_dir).folder.id
+        f2 = db.add_folder(f2_dir).folder.id
+
+        id_src = _add_doc(
+            db,
+            f1,
+            f1_dir / "src_transformer.pdf",
+            title="Transformer Architecture",
+            abstract="Self-attention layers for sequence modeling.",
+        )
+        id_peer_f1 = _add_doc(
+            db,
+            f1,
+            f1_dir / "peer_attention.pdf",
+            title="Efficient Attention",
+            abstract="Sparse transformer attention speedup.",
+        )
+        id_peer_f2 = _add_doc(
+            db,
+            f2,
+            f2_dir / "cross_lang_bien_ap.pdf",
+            title="Mo hinh ngon ngu",
+            abstract="Kien truc bien ap transformer da ngon ngu.",
+        )
+        id_other = _add_doc(
+            db,
+            f1,
+            f1_dir / "protein.pdf",
+            title="Protein Folding",
+            abstract="Biology and DNA structure analysis.",
+        )
+
+        store = FaissVectorStore.load_or_create(cfg.paths.faiss_path, dim=4)
+        store.sync_with_db(db, _KeywordEmbedder())
+
+        spy = _SpyEmbedder()
+        reranker = _FixedReranker({})
+        searcher = HybridSearcher(
+            db,
+            cfg,
+            vector_store=store,
+            embedder=spy,
+            reranker=reranker,
+        )
+
+        resp = searcher.find_similar(id_src, top_k=10)
+        assert resp.source_doc_id == id_src
+        assert resp.source_label == "Transformer Architecture"
+        assert spy.calls == 0
+        assert reranker.calls == 0
+        hit_ids = [h.document.id for h in resp.matches]
+        assert id_src not in hit_ids
+        assert set(hit_ids[:2]) == {id_peer_f1, id_peer_f2}
+        assert hit_ids[-1] == id_other
+        assert resp.matches[0].score > resp.matches[-1].score
+
+        resp_f2 = searcher.find_similar(id_src, folder_id=f2, top_k=10)
+        assert [h.document.id for h in resp_f2.matches] == [id_peer_f2]
+
+
+def test_find_similar_to_pdf_indexed_and_external(tmp_path: Path) -> None:
+    import pymupdf
+
+    cfg = _build_config(tmp_path)
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    indexed_pdf = papers / "indexed_db.pdf"
+    indexed_pdf.write_bytes(b"%PDF-1.4")
+
+    ext_pdf = tmp_path / "external_query.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 100),
+        "External Diffusion Study\nAbstract: Diffusion image synthesis and denoising models.",
+    )
+    doc.save(ext_pdf)
+    doc.close()
+
+    with Database(cfg.paths.db_path) as db:
+        fid = db.add_folder(papers).folder.id
+        id_db = _add_doc(
+            db,
+            fid,
+            indexed_pdf,
+            title="SQLite Indexing",
+            abstract="Database indexing with sqlite and FTS5.",
+        )
+        id_db2 = _add_doc(
+            db,
+            fid,
+            papers / "db_tuning.pdf",
+            title="Database Tuning",
+            abstract="SQLite index performance optimization.",
+        )
+        id_diff = _add_doc(
+            db,
+            fid,
+            papers / "diffusion_model.pdf",
+            title="Image Diffusion",
+            abstract="Diffusion models for image generation.",
+        )
+
+        store = FaissVectorStore.load_or_create(cfg.paths.faiss_path, dim=4)
+        store.sync_with_db(db, _KeywordEmbedder())
+
+        searcher = HybridSearcher(
+            db,
+            cfg,
+            vector_store=store,
+            embedder=_KeywordEmbedder(),
+        )
+
+        # Indexed PDF takes the fast path and excludes itself
+        res_indexed = searcher.find_similar_to_pdf(indexed_pdf, top_k=5)
+        assert res_indexed.source_doc_id == id_db
+        assert id_db not in [h.document.id for h in res_indexed.matches]
+        assert res_indexed.matches[0].document.id == id_db2
+
+        # External PDF extracts + encodes and ranks diffusion doc first
+        res_ext = searcher.find_similar_to_pdf(ext_pdf, top_k=5)
+        assert res_ext.source_doc_id is None
+        assert res_ext.matches[0].document.id == id_diff

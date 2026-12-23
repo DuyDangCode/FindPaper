@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-from textual.containers import VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Input, ListView, Select, Static
 
 from findpaper.config import AppConfig, AppPaths, SearchConfig, load_config
@@ -314,17 +314,83 @@ def test_tui_vim_navigation_pane_switch_and_preview_scroll(tmp_path: Path) -> No
             await pilot.pause()
             assert right_pane.scroll_y == 0
 
-            # Switch back to left pane with 'h', then toggle with ctrl+j/ctrl+k
+            # Switch back to left pane with 'h', then test ctrl+1/ctrl+2 and corner titles
             await pilot.press("h")
             await pilot.pause()
             assert list_view.has_focus
 
-            await pilot.press("ctrl+j")
+            left_pane = app.query_one("#left-pane", Vertical)
+            assert "Ctrl+1" in str(left_pane.border_title)
+            assert "Ctrl+2" in str(right_pane.border_title)
+
+            await pilot.press("ctrl+2")
             await pilot.pause()
             assert right_pane.has_focus
 
-            await pilot.press("ctrl+k")
+            await pilot.press("ctrl+1")
             await pilot.pause()
             assert list_view.has_focus
+
+            # Pressing ctrl+2 while search input has focus switches to right pane
+            search_input.focus()
+            await pilot.pause()
+            await pilot.press("ctrl+2")
+            await pilot.pause()
+            assert right_pane.has_focus
+
+    asyncio.run(_run())
+
+
+def test_tui_find_similar_excludes_source_filters_folder_and_exits_on_type(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+
+            # Typing 'm' in search input inserts the letter normally
+            search_input = app.query_one("#search-input", Input)
+            await pilot.press("m")
+            await pilot.pause()
+            assert search_input.value == "m"
+
+            # Clear input, select first doc (attention_paper.pdf), press 'm'
+            search_input.value = ""
+            await pilot.pause()
+            list_view = app.query_one("#results-list", ListView)
+            list_view.focus()
+            await pilot.pause()
+            source_item = list_view.highlighted_child
+            assert isinstance(source_item, ResultItem)
+            source_id = source_item.doc.id
+
+            await pilot.press("m")
+            await pilot.pause(0.2)
+
+            items = [child for child in list_view.children if isinstance(child, ResultItem)]
+            assert items
+            assert source_id not in [it.doc.id for it in items]
+            assert "Similar to" in str(app.query_one("#results-meta", Static).render())
+
+            # Press 'f' twice to filter to folder2 (only graph_theory.pdf)
+            await pilot.press("f")
+            await pilot.pause(0.2)
+            await pilot.press("f")
+            await pilot.pause(0.2)
+            items_f2 = [child for child in list_view.children if isinstance(child, ResultItem)]
+            assert [it.doc.file_name for it in items_f2] == ["graph_theory.pdf"]
+
+            # Typing into search input exits similar mode
+            search_input.focus()
+            await pilot.press("a")
+            await pilot.pause(0.1)
+            assert app._similar_doc_id is None
 
     asyncio.run(_run())

@@ -159,6 +159,19 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Local fallback (LLM error/timeout)",
         "vi": "Fallback local (LLM lỗi/timeout)",
     },
+    # CLI similar
+    "cli.similar.group": {
+        "en": "Similar to: {source}",
+        "vi": "Tương tự với: {source}",
+    },
+    "cli.similar.not_found": {
+        "en": "Could not find a matching document or PDF file for: {target}",
+        "vi": "Không tìm thấy tài liệu hoặc file PDF phù hợp cho: {target}",
+    },
+    "cli.similar.no_results": {
+        "en": "No similar documents found for: {source}",
+        "vi": "Không tìm thấy tài liệu tương tự cho: {source}",
+    },
     # CLI enrich
     "cli.enrich.disabled": {
         "en": (
@@ -240,6 +253,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "vi": "Gõ lọc tên · Enter tìm ngữ nghĩa (Vi ↔ En)...",
     },
     "tui.status_ready": {"en": "Ready", "vi": "Sẵn sàng"},
+    "tui.pane_left": {"en": "[Ctrl+1] Papers", "vi": "[Ctrl+1] Danh sách"},
+    "tui.pane_right": {"en": "[Ctrl+2] Preview", "vi": "[Ctrl+2] Xem trước"},
     "tui.folder_all": {"en": "All", "vi": "Tất cả"},
     "tui.threshold_on": {"en": "Threshold: {val:.2f}", "vi": "Ngưỡng: {val:.2f}"},
     "tui.threshold_off": {"en": "Threshold: Off", "vi": "Ngưỡng: Tắt"},
@@ -322,6 +337,27 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "tui.settings_saved": {
         "en": "Saved settings ({path})",
         "vi": "Đã lưu cài đặt ({path})",
+    },
+    # TUI Similar
+    "tui.similar_searching": {
+        "en": "Finding similar papers...",
+        "vi": "Đang tìm bài tương tự...",
+    },
+    "tui.similar_meta": {
+        "en": "Similar to '{source}': {count} ({ms:.0f} ms)",
+        "vi": "Tương tự '{source}': {count} ({ms:.0f} ms)",
+    },
+    "tui.similar_status": {
+        "en": "Showing papers similar to: {source}",
+        "vi": "Đang hiện các bài tương tự: {source}",
+    },
+    "tui.similar_empty": {
+        "en": "[dim]No similar papers found for '{source}'.[/dim]",
+        "vi": "[dim]Không tìm thấy bài tương tự cho '{source}'.[/dim]",
+    },
+    "tui.similar_no_selection": {
+        "en": "Select a paper first to find similar ones",
+        "vi": "Hãy chọn một bài báo trước để tìm bài tương tự",
     },
     # TUI Settings Modal
     "tui.settings.title": {"en": "FindPaper Settings", "vi": "Cài đặt FindPaper"},
