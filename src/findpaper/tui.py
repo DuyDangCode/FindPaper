@@ -385,14 +385,7 @@ class FindPaperApp(App[None]):
     }
     #left-pane {
         width: 46%;
-        border: round $primary-darken-2;
-        border-title-align: left;
         padding: 0 1;
-    }
-    #left-pane:focus-within {
-        border: round $accent;
-        border-title-color: $accent;
-        border-title-style: bold;
     }
     #right-pane {
         width: 54%;
@@ -406,7 +399,7 @@ class FindPaperApp(App[None]):
         border-title-style: bold;
     }
     #search-input {
-        margin: 0;
+        margin: 1 0 0 0;
     }
     #results-meta {
         height: 1;
@@ -415,6 +408,13 @@ class FindPaperApp(App[None]):
     }
     #results-list {
         height: 1fr;
+        border: round $primary-darken-2;
+        border-title-align: left;
+    }
+    #results-list:focus {
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
     }
     #status-bar {
         height: 1;
@@ -432,10 +432,10 @@ class FindPaperApp(App[None]):
         Binding("l", "focus_right_pane", "Right", show=False),
         Binding("g", "nav_top", "Top", show=False),
         Binding("G", "nav_bottom", "Bottom", show=False),
-        Binding("ctrl+h", "focus_left_pane", "Left", show=False, priority=True),
-        Binding("ctrl+l", "focus_right_pane", "Right", show=False, priority=True),
-        Binding("ctrl+1", "focus_left_pane", "Panel 1", show=False, priority=True),
-        Binding("ctrl+2", "focus_right_pane", "Panel 2", show=False, priority=True),
+        Binding("ctrl+h", "pane_left", "Pane Left", show=False, priority=True),
+        Binding("ctrl+l", "pane_right", "Pane Right", show=False, priority=True),
+        Binding("ctrl+j", "pane_down", "Pane Down", show=False, priority=True),
+        Binding("ctrl+k", "pane_up", "Pane Up", show=False, priority=True),
         Binding("t", "toggle_threshold", "Threshold"),
         Binding("m", "find_similar", "Similar"),
         Binding("f", "cycle_folder", "Folder"),
@@ -526,7 +526,7 @@ class FindPaperApp(App[None]):
             self._background_enrich_worker()
 
     def _update_pane_titles(self) -> None:
-        self.query_one("#left-pane", Vertical).border_title = self._t("tui.pane_left")
+        self.query_one("#results-list", ListView).border_title = self._t("tui.pane_left")
         self.query_one("#right-pane", VerticalScroll).border_title = self._t("tui.pane_right")
 
     def _reload_folders(self) -> None:
@@ -620,6 +620,12 @@ class FindPaperApp(App[None]):
             if len(list_view.children) > 0:
                 list_view.focus()
                 event.prevent_default()
+        elif (
+            event.key == "backspace"
+            and self.query_one("#right-pane", VerticalScroll).has_focus
+        ):
+            self.action_pane_left()
+            event.prevent_default()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "search-input":
@@ -861,6 +867,21 @@ class FindPaperApp(App[None]):
 
     def action_focus_right_pane(self) -> None:
         self.query_one("#right-pane", VerticalScroll).focus()
+
+    def action_pane_left(self) -> None:
+        if self.query_one("#right-pane", VerticalScroll).has_focus:
+            self.query_one("#results-list", ListView).focus()
+
+    def action_pane_right(self) -> None:
+        self.query_one("#right-pane", VerticalScroll).focus()
+
+    def action_pane_down(self) -> None:
+        if self.query_one("#search-input", Input).has_focus:
+            self.query_one("#results-list", ListView).focus()
+
+    def action_pane_up(self) -> None:
+        if self.query_one("#results-list", ListView).has_focus:
+            self.query_one("#search-input", Input).focus()
 
     def action_nav_down(self) -> None:
         right_pane = self.query_one("#right-pane", VerticalScroll)

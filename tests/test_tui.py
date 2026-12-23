@@ -314,29 +314,44 @@ def test_tui_vim_navigation_pane_switch_and_preview_scroll(tmp_path: Path) -> No
             await pilot.pause()
             assert right_pane.scroll_y == 0
 
-            # Switch back to left pane with 'h', then test ctrl+1/ctrl+2 and corner titles
+            # Switch back to left pane with 'h', then test Vim directional pane nav and titles
             await pilot.press("h")
             await pilot.pause()
             assert list_view.has_focus
 
             left_pane = app.query_one("#left-pane", Vertical)
-            assert "Ctrl+1" in str(left_pane.border_title)
-            assert "Ctrl+2" in str(right_pane.border_title)
+            assert left_pane.border_title is None
+            assert "Ctrl+H/J" in str(list_view.border_title)
+            assert "Ctrl+L" in str(right_pane.border_title)
 
-            await pilot.press("ctrl+2")
+            # From results list: ctrl+k -> search input; ctrl+j -> results list
+            await pilot.press("ctrl+k")
             await pilot.pause()
-            assert right_pane.has_focus
+            assert search_input.has_focus
 
-            await pilot.press("ctrl+1")
+            await pilot.press("ctrl+j")
             await pilot.pause()
             assert list_view.has_focus
 
-            # Pressing ctrl+2 while search input has focus switches to right pane
-            search_input.focus()
-            await pilot.pause()
-            await pilot.press("ctrl+2")
+            # From results list: ctrl+l -> right pane; ctrl+h -> results list
+            await pilot.press("ctrl+l")
             await pilot.pause()
             assert right_pane.has_focus
+
+            await pilot.press("ctrl+h")
+            await pilot.pause()
+            assert list_view.has_focus
+
+            # From search input: ctrl+l -> right pane; backspace (terminal Ctrl+H) -> results list
+            search_input.focus()
+            await pilot.pause()
+            await pilot.press("ctrl+l")
+            await pilot.pause()
+            assert right_pane.has_focus
+
+            await pilot.press("backspace")
+            await pilot.pause()
+            assert list_view.has_focus
 
     asyncio.run(_run())
 
