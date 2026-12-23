@@ -17,7 +17,9 @@ from findpaper.db import (
     FolderNotFoundError,
     InvalidFolderError,
     NestedFolderError,
+    normalize_folder_path,
 )
+from findpaper.sync import SyncLockError, sync_folders
 
 app = typer.Typer(
     name="findpaper",
@@ -70,6 +72,22 @@ def _format_timestamp(ts: str | None) -> str:
     if ts is None:
         return "Chưa sync"
     return ts[:19].replace("T", " ")
+
+
+def _format_duration_ms(duration_ms: float) -> str:
+    if duration_ms < 1000:
+        return f"{duration_ms:.1f} ms"
+    return f"{duration_ms / 1000.0:.2f} s"
+
+
+def _resolve_folder_id(db: Database, target: str) -> int:
+    raw_str = target.strip()
+    folder = db.get_folder_by_id(int(raw_str)) if raw_str.isdigit() else None
+    if folder is None and raw_str:
+        folder = db.get_folder_by_path(normalize_folder_path(raw_str))
+    if folder is None:
+        raise FolderNotFoundError(f"Không tìm thấy thư mục trong chỉ mục: {raw_str}")
+    return folder.id
 
 
 @app.command("add")
@@ -211,3 +229,83 @@ def show_status() -> None:
     table.add_row("Chế độ LLM", llm_text)
 
     _console.print(table)
+
+
+@app.command("sync")
+def sync_command(
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            "-f",
+            help="Chỉ đồng bộ một thư mục cụ thể theo ID hoặc đường dẫn.",
+        ),
+    ] = None,
+) -> None:
+    """Đồng bộ tăng dần các thư mục PDF với chỉ mục SQLite."""
+    config = _load_config_or_exit()
+
+    with Database(config.paths.db_path) as db:
+        if folder is None and not db.list_folders():
+            _console.print(
+                "Chưa có thư mục nào được đăng ký. Dùng 'findpaper add <thư_mục>' để thêm."
+            )
+            return
+
+        folder_id: int | None = None
+        if folder is not None:
+            try:
+                folder_id = _resolve_folder_id(db, folder)
+            except FolderNotFoundError as exc:
+                _err_console.print(f"[red]✗[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+        try:
+            report = sync_folders(
+                db,
+                lock_path=config.paths.sync_lock_path,
+                max_file_size_mb=config.indexing.max_file_size_mb,
+                folder_id=folder_id,
+            )
+        except SyncLockError as exc:
+            _err_console.print(f"[yellow]![/yellow] {exc}")
+            raise typer.Exit(code=1) from exc
+        except FolderNotFoundError as exc:
+            _err_console.print(f"[red]✗[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    for mf in report.missing_folders:
+        _err_console.print(
+            f"[yellow]![/yellow] Thư mục không tồn tại trên đĩa (bỏ qua): #{mf.id} {mf.path}"
+        )
+    for err_path, err_msg in report.read_errors:
+        _err_console.print(f"[yellow]![/yellow] Không thể đọc file {err_path}: {err_msg}")
+
+    scanned_text = str(len(report.scanned_folders))
+    if report.missing_folders:
+        scanned_text += f" [yellow]({len(report.missing_folders)} không tồn tại)[/yellow]"
+
+    table = Table(title="Kết quả đồng bộ FindPaper", show_header=False)
+    table.add_column("Mục", style="bold")
+    table.add_column("Giá trị")
+
+    table.add_row("Thư mục đã quét", scanned_text)
+    table.add_row("Thêm mới", str(len(report.added)))
+    table.add_row("Cập nhật", str(len(report.modified)))
+    table.add_row("Đổi tên / Di chuyển", str(len(report.renamed)))
+    table.add_row("Đã xóa", str(len(report.deleted)))
+    table.add_row("Bỏ qua", str(len(report.skipped)))
+    table.add_row("Không đổi", str(report.unchanged_count))
+    if report.touched:
+        table.add_row("Chỉ đổi mtime", str(len(report.touched)))
+    if report.read_errors:
+        table.add_row("Lỗi đọc file", str(len(report.read_errors)))
+    table.add_row("Thời gian", _format_duration_ms(report.duration_ms))
+
+    _console.print(table)
+
+    if report.pending_documents:
+        _console.print(
+            f"[dim]Có {len(report.pending_documents)} tài liệu ở trạng thái pending "
+            "chờ trích xuất/đánh chỉ mục.[/dim]"
+        )

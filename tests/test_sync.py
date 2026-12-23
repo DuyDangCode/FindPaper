@@ -8,13 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from findpaper.db import Database, FolderNotFoundError
+from findpaper.db import Database, DocumentRecord, FolderNotFoundError
 from findpaper.sync import (
     SKIP_REASON_FILE_TOO_LARGE,
+    BackgroundSyncResult,
+    BackgroundSyncWorker,
     SyncLockError,
+    SyncProgress,
     acquire_sync_lock,
     compute_file_hash,
     compute_sync_diff,
+    run_fast_sync,
     scan_folder_pdfs,
     sync_folders,
 )
@@ -427,3 +431,342 @@ def test_sync_folders_respects_lock_and_is_idempotent(tmp_path: Path) -> None:
         assert second.deleted == ()
         assert second.skipped == ()
         assert second.unchanged_count == 1
+
+
+def test_run_fast_sync_deletes_and_renames_immediately_leaving_added_modified_pending(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "papers"
+    renamed_old = _write_pdf(root / "old_name.pdf", b"%PDF-1.4\nrename-me-unique\n")
+    deleted_pdf = _write_pdf(root / "deleted.pdf", b"%PDF-1.4\ndelete-me\n")
+    modified_pdf = _write_pdf(root / "modified.pdf", b"%PDF-1.4\nmod-v1\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+        initial = sync_folders(db, lock_path=lock_path)
+        by_name = {d.file_name: d for d in initial.added}
+
+        with db._conn:
+            db._conn.execute(
+                "UPDATE documents SET title = ?, llm_summary = ?, index_status = 'indexed' "
+                "WHERE id = ?",
+                ("Kept Title", "Kept Summary", by_name["old_name.pdf"].id),
+            )
+
+        renamed_new = root / "new_name.pdf"
+        renamed_old.rename(renamed_new)
+        deleted_pdf.unlink()
+        m_stat = modified_pdf.stat()
+        modified_pdf.write_bytes(b"%PDF-1.4\nmod-v2-changed\n")
+        os.utime(modified_pdf, (m_stat.st_atime, m_stat.st_mtime + 5.0))
+        added_pdf = _write_pdf(root / "brand_new.pdf", b"%PDF-1.4\nbrand-new\n")
+
+        fast = run_fast_sync(db, lock_path=lock_path)
+
+        assert [d.file_path for d in fast.renamed] == [renamed_new]
+        assert fast.renamed[0].title == "Kept Title"
+        assert fast.renamed[0].llm_summary == "Kept Summary"
+        assert [d.file_path for d in fast.deleted] == [deleted_pdf]
+        assert db.get_document_by_path(deleted_pdf) is None
+        assert [d.file_path for d in fast.pending_added] == [added_pdf]
+        assert [c.disk_file.file_path for c in fast.pending_modified] == [modified_pdf]
+        assert fast.has_background_work is True
+        assert db.get_document_by_path(added_pdf) is None
+
+
+def test_run_fast_sync_does_not_hash_unrelated_added_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "papers"
+    _write_pdf(root / "new_a.pdf", b"%PDF-1.4\na\n")
+    _write_pdf(root / "new_b.pdf", b"%PDF-1.4\nb\n")
+    lock_path = tmp_path / "sync.lock"
+
+    hash_calls = 0
+
+    def counting_hash(path: Path, *, chunk_size: int = 65536) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return compute_file_hash(path, chunk_size=chunk_size)
+
+    monkeypatch.setattr("findpaper.sync.compute_file_hash", counting_hash)
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(root)
+        fast = run_fast_sync(db, lock_path=lock_path)
+
+    assert len(fast.pending_added) == 2
+    assert hash_calls == 0
+
+
+def test_background_sync_worker_processes_fast_result_and_invokes_hooks(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    pdf_a = _write_pdf(root / "a.pdf", b"%PDF-1.4\na\n")
+    pdf_b = _write_pdf(root / "b.pdf", b"%PDF-1.4\nb\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+        fast = run_fast_sync(db, lock_path=lock_path)
+
+    main_tid = threading.get_ident()
+    worker_tids: set[int] = set()
+    progress_events: list[SyncProgress] = []
+    completed_results: list[BackgroundSyncResult] = []
+
+    def processor(bg_db: Database, doc: DocumentRecord) -> None:
+        worker_tids.add(threading.get_ident())
+        with bg_db._conn:
+            bg_db._conn.execute(
+                "UPDATE documents SET index_status = 'indexed' WHERE id = ?",
+                (doc.id,),
+            )
+
+    worker = BackgroundSyncWorker(
+        db_path=db_path,
+        lock_path=lock_path,
+        fast_result=fast,
+        on_process_pending=processor,
+        on_progress=progress_events.append,
+        on_complete=completed_results.append,
+    )
+    worker.start()
+    result = worker.wait(timeout=5.0)
+
+    assert result is not None
+    assert result.status == "completed"
+    assert result.processed_count == 2
+    assert result.process_errors == ()
+    assert result.report is not None
+    assert {d.file_path for d in result.report.added} == {pdf_a, pdf_b}
+    assert worker_tids and main_tid not in worker_tids
+    assert len(completed_results) == 1
+    assert any(p.phase == "syncing" for p in progress_events)
+    assert any(p.phase == "processing" for p in progress_events)
+    assert progress_events[-1].phase == "done"
+
+    with Database(db_path) as db:
+        docs = db.list_documents()
+        assert len(docs) == 2
+        assert all(d.index_status == "indexed" for d in docs)
+
+
+def test_background_sync_worker_standalone_and_resumes_existing_pending(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    existing_pdf = _write_pdf(root / "existing_pending.pdf", b"%PDF-1.4\nexisting\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        folder = db.add_folder(root).folder
+        stat = existing_pdf.stat()
+        db.insert_document(
+            folder_id=folder.id,
+            file_path=existing_pdf,
+            mtime=stat.st_mtime,
+            file_size=stat.st_size,
+            content_hash=compute_file_hash(existing_pdf),
+            index_status="pending",
+        )
+
+    new_pdf = _write_pdf(root / "new_file.pdf", b"%PDF-1.4\nnew\n")
+    seen_paths: list[Path] = []
+
+    def processor(bg_db: Database, doc: DocumentRecord) -> None:
+        seen_paths.append(doc.file_path)
+        with bg_db._conn:
+            bg_db._conn.execute(
+                "UPDATE documents SET index_status = 'indexed' WHERE id = ?",
+                (doc.id,),
+            )
+
+    worker = BackgroundSyncWorker(
+        db_path=db_path,
+        lock_path=lock_path,
+        fast_result=None,
+        on_process_pending=processor,
+    )
+    worker.start()
+    result = worker.wait(timeout=5.0)
+
+    assert result is not None
+    assert result.status == "completed"
+    assert result.processed_count == 2
+    assert set(seen_paths) == {existing_pdf, new_pdf}
+
+
+def test_background_sync_worker_continues_on_processor_error(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    bad_pdf = _write_pdf(root / "bad.pdf", b"%PDF-1.4\nbad\n")
+    good_pdf = _write_pdf(root / "good.pdf", b"%PDF-1.4\ngood\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+
+    def processor(bg_db: Database, doc: DocumentRecord) -> None:
+        if doc.file_path == bad_pdf:
+            raise ValueError("corrupt pdf")
+        with bg_db._conn:
+            bg_db._conn.execute(
+                "UPDATE documents SET index_status = 'indexed' WHERE id = ?",
+                (doc.id,),
+            )
+
+    worker = BackgroundSyncWorker(
+        db_path=db_path,
+        lock_path=lock_path,
+        on_process_pending=processor,
+    )
+    worker.start()
+    result = worker.wait(timeout=5.0)
+
+    assert result is not None
+    assert result.status == "completed"
+    assert result.processed_count == 1
+    assert len(result.process_errors) == 1
+    assert "corrupt pdf" in result.process_errors[0][1]
+
+    with Database(db_path) as db:
+        good_doc = db.get_document_by_path(good_pdf)
+        assert good_doc is not None
+        assert good_doc.index_status == "indexed"
+
+
+def test_background_sync_worker_supports_cancel(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    _write_pdf(root / "p1.pdf", b"%PDF-1.4\n1\n")
+    _write_pdf(root / "p2.pdf", b"%PDF-1.4\n2\n")
+    _write_pdf(root / "p3.pdf", b"%PDF-1.4\n3\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+
+    started_first = threading.Event()
+    release_first = threading.Event()
+    processed_ids: list[int] = []
+
+    def processor(_bg_db: Database, doc: DocumentRecord) -> None:
+        processed_ids.append(doc.id)
+        if len(processed_ids) == 1:
+            started_first.set()
+            assert release_first.wait(timeout=2.0)
+
+    worker = BackgroundSyncWorker(
+        db_path=db_path,
+        lock_path=lock_path,
+        on_process_pending=processor,
+    )
+    worker.start()
+    assert started_first.wait(timeout=2.0)
+    worker.cancel()
+    release_first.set()
+
+    result = worker.wait(timeout=5.0)
+    assert result is not None
+    assert result.status == "cancelled"
+    assert worker.is_cancelled is True
+    assert len(processed_ids) == 1
+
+
+def test_background_sync_worker_reports_locked_when_lock_held(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    _write_pdf(root / "p.pdf", b"%PDF-1.4\np\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+
+    with acquire_sync_lock(lock_path):
+        worker = BackgroundSyncWorker(
+            db_path=db_path,
+            lock_path=lock_path,
+            lock_timeout=0.0,
+        )
+        worker.start()
+        result = worker.wait(timeout=5.0)
+
+    assert result is not None
+    assert result.status == "locked"
+    assert isinstance(result.error, SyncLockError)
+
+
+def test_sync_records_read_errors_and_ignores_vanished_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "papers"
+    ok_pdf = _write_pdf(root / "ok.pdf", b"%PDF-1.4\nok\n")
+    denied_pdf = _write_pdf(root / "denied.pdf", b"%PDF-1.4\ndenied\n")
+    vanished_pdf = _write_pdf(root / "vanished.pdf", b"%PDF-1.4\ngone\n")
+    lock_path = tmp_path / "sync.lock"
+
+    real_hash = compute_file_hash
+
+    def fake_hash(path: Path, *, chunk_size: int = 65536) -> str:
+        if path == denied_pdf:
+            raise PermissionError("permission denied")
+        if path == vanished_pdf:
+            raise FileNotFoundError("gone")
+        return real_hash(path, chunk_size=chunk_size)
+
+    monkeypatch.setattr("findpaper.sync.compute_file_hash", fake_hash)
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(root)
+        with caplog.at_level("WARNING"):
+            report = sync_folders(db, lock_path=lock_path)
+
+    assert [d.file_path for d in report.added] == [ok_pdf]
+    assert len(report.read_errors) == 1
+    assert report.read_errors[0][0] == denied_pdf
+    assert "permission denied" in report.read_errors[0][1]
+    assert "denied.pdf" in caplog.text
+
+
+def test_background_sync_worker_propagates_read_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "papers"
+    ok_pdf = _write_pdf(root / "ok.pdf", b"%PDF-1.4\nok\n")
+    denied_pdf = _write_pdf(root / "denied.pdf", b"%PDF-1.4\ndenied\n")
+    lock_path = tmp_path / "sync.lock"
+    db_path = tmp_path / "findpaper.db"
+
+    real_hash = compute_file_hash
+
+    def fake_hash(path: Path, *, chunk_size: int = 65536) -> str:
+        if path == denied_pdf:
+            raise PermissionError("permission denied")
+        return real_hash(path, chunk_size=chunk_size)
+
+    monkeypatch.setattr("findpaper.sync.compute_file_hash", fake_hash)
+
+    with Database(db_path) as db:
+        db.add_folder(root)
+        fast = run_fast_sync(db, lock_path=lock_path)
+
+    worker = BackgroundSyncWorker(
+        db_path=db_path,
+        lock_path=lock_path,
+        fast_result=fast,
+    )
+    worker.start()
+    result = worker.wait(timeout=5.0)
+
+    assert result is not None
+    assert result.status == "completed"
+    assert result.report is not None
+    assert [d.file_path for d in result.report.added] == [ok_pdf]
+    assert len(result.report.read_errors) == 1
+    assert result.report.read_errors[0][0] == denied_pdf
