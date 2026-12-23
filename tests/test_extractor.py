@@ -431,3 +431,41 @@ def test_background_sync_worker_with_extraction_processor(tmp_path: Path) -> Non
         assert docs["corrupt.pdf"].index_status == "error"
         assert docs["corrupt.pdf"].skip_reason == ERROR_REASON_CORRUPT_PDF
         assert len(db.get_document_sections(docs["good.pdf"].id)) >= 2
+
+
+def test_extract_pdf_elsevier_highlights_and_spaced_abstract(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "elsevier_paper.pdf"
+    doc = pymupdf.open()
+
+    # Page 0: Highlights cover page
+    p0 = doc.new_page(width=595, height=794)
+    p0.insert_text((51, 65), "Highlights", fontsize=14)
+    p0.insert_text((51, 90), "Agentic RAG for Financial Document QA", fontsize=12)
+    p0.insert_text((66, 130), "- Bullet one about agentic retrieval.", fontsize=10)
+
+    # Page 1: Main title, spaced-out A R T I C L E I N F O & A B S T R A C T
+    p1 = doc.new_page(width=595, height=794)
+    p1.insert_text((51, 70), "Agentic RAG for Financial Document QA", fontsize=17)
+    p1.insert_text((51, 105), "Alice Nguyen, Bob Tran", fontsize=11)
+    p1.insert_text((51, 160), "A R T I C L E I N F O", fontsize=10)
+    p1.insert_text((224, 160), "A B S T R A C T", fontsize=10)
+    p1.insert_text(
+        (224, 185),
+        "Financial document QA demands multi-step numerical reasoning.",
+        fontsize=9,
+    )
+    p1.insert_text((51, 185), "Keywords: RAG, Finance", fontsize=9)
+    p1.insert_text((51, 410), "1. Introduction\nWe introduce FinAgent-RAG.", fontsize=10)
+    p1.insert_text((306, 410), "Conclusion\nFinAgent-RAG improves accuracy.", fontsize=10)
+
+    doc.save(pdf_path)
+    doc.close()
+
+    result = extract_pdf(pdf_path)
+
+    assert result.is_ok
+    assert result.title == "Agentic RAG for Financial Document QA"
+    assert result.abstract is not None
+    assert "multi-step numerical reasoning" in result.abstract
+    assert result.conclusion is not None
+    assert "FinAgent-RAG improves accuracy" in result.conclusion

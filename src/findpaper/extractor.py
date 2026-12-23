@@ -103,6 +103,10 @@ _OTHER_HEADINGS = frozenset(
         "acknowledgments",
         "acknowledgements",
         "lời cảm ơn",
+        "highlights",
+        "graphical abstract",
+        "article info",
+        "articleinfo",
     }
 )
 
@@ -389,8 +393,12 @@ def _classify_heading(line: str) -> tuple[str | None, str | None]:
             return "conclusion", remainder
         if cand in _CUTOFF_HEADINGS:
             return "cutoff", remainder
+        if cand in _OTHER_HEADINGS:
+            return "other", remainder
 
     normalized = _HEADING_PREFIX_RE.sub("", stripped).strip().rstrip(":").lower()
+    if re.fullmatch(r"[a-z](?:\s+[a-z]){3,}", normalized):
+        normalized = re.sub(r"\s+", "", normalized)
     if normalized in _ABSTRACT_HEADINGS:
         return "abstract", None
     if normalized in _CONCLUSION_HEADINGS:
@@ -445,6 +453,28 @@ def _extract_metadata(
         and not _NOISE_TITLE_LINE_RE.match(line.text)
         and _classify_heading(line.text)[0] is None
     ]
+    if len(ordered_pages) > 1 and page0_blocks:
+        first_line_lower = page0_blocks[0].lines[0].text.strip().lower()
+        if first_line_lower in {"highlights", "graphical abstract"} or not any(
+            line.max_font_size >= max(body_font_size * 1.15, 13.0)
+            for line in candidate_title_lines
+        ):
+            page1_height = page_heights[1] if len(page_heights) > 1 else 842.0
+            page1_upper = [
+                line
+                for block in ordered_pages[1]
+                if block.y0 <= page1_height * 0.55
+                for line in block.lines
+                if 8 <= len(line.text) <= 300
+                and not _NOISE_TITLE_LINE_RE.match(line.text)
+                and _classify_heading(line.text)[0] is None
+            ]
+            if page1_upper:
+                p0_max = max((line.max_font_size for line in candidate_title_lines), default=0.0)
+                p1_max = max(line.max_font_size for line in page1_upper)
+                if p1_max > p0_max:
+                    candidate_title_lines = page1_upper
+
     if candidate_title_lines:
         max_fs = max(line.max_font_size for line in candidate_title_lines)
         if max_fs >= max(body_font_size * 1.15, 13.0):
