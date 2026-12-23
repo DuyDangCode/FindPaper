@@ -24,6 +24,7 @@ def test_app_paths_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert paths.config_path == tmp_path / ".config" / "findpaper" / "config.toml"
     assert paths.db_path == tmp_path / ".local" / "share" / "findpaper" / "findpaper.db"
     assert paths.faiss_path == tmp_path / ".local" / "share" / "findpaper" / "vectors.faiss"
+    assert paths.sync_lock_path == tmp_path / ".local" / "share" / "findpaper" / "sync.lock"
     assert paths.models_cache_dir == tmp_path / ".cache" / "findpaper" / "models"
 
 

@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
+
+IndexStatus = Literal["pending", "indexed", "skipped", "error"]
+EnrichmentStatus = Literal["pending", "done", "error", "skipped"]
 
 
 class FolderError(Exception):
@@ -62,6 +67,30 @@ class AddFolderResult:
 class RemoveFolderResult:
     folder: WatchedFolder
     removed_doc_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentRecord:
+    id: int
+    folder_id: int
+    file_path: Path
+    file_name: str
+    mtime: float
+    file_size: int
+    content_hash: str | None
+    total_pages: int | None
+    title: str | None
+    authors: str | None
+    year: int | None
+    abstract: str | None
+    conclusion: str | None
+    llm_summary: str | None
+    keywords: str | None
+    index_status: str
+    skip_reason: str | None
+    enrichment_status: str
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +153,31 @@ def _row_to_watched_folder(row: sqlite3.Row) -> WatchedFolder:
     )
 
 
+def _row_to_document_record(row: sqlite3.Row) -> DocumentRecord:
+    return DocumentRecord(
+        id=int(row["id"]),
+        folder_id=int(row["folder_id"]),
+        file_path=Path(row["file_path"]),
+        file_name=str(row["file_name"]),
+        mtime=float(row["mtime"]),
+        file_size=int(row["file_size"]),
+        content_hash=row["content_hash"],
+        total_pages=row["total_pages"],
+        title=row["title"],
+        authors=row["authors"],
+        year=row["year"],
+        abstract=row["abstract"],
+        conclusion=row["conclusion"],
+        llm_summary=row["llm_summary"],
+        keywords=row["keywords"],
+        index_status=str(row["index_status"]),
+        skip_reason=row["skip_reason"],
+        enrichment_status=str(row["enrichment_status"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
 class Database:
     """SQLite storage layer for watched folders and indexed PDF metadata."""
 
@@ -163,7 +217,7 @@ class Database:
                     file_path TEXT NOT NULL UNIQUE,
                     file_name TEXT NOT NULL,
                     mtime REAL NOT NULL,
-                    file_size INTEGER NOT NULL,
+                    file_size INTEGER NOT NULL CHECK (file_size >= 0),
                     content_hash TEXT,
                     total_pages INTEGER,
                     title TEXT,
@@ -173,9 +227,11 @@ class Database:
                     conclusion TEXT,
                     llm_summary TEXT,
                     keywords TEXT,
-                    index_status TEXT NOT NULL DEFAULT 'pending',
+                    index_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (index_status IN ('pending', 'indexed', 'skipped', 'error')),
                     skip_reason TEXT,
-                    enrichment_status TEXT NOT NULL DEFAULT 'pending',
+                    enrichment_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (enrichment_status IN ('pending', 'done', 'error', 'skipped')),
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (folder_id) REFERENCES watched_folders(id) ON DELETE CASCADE
@@ -183,6 +239,7 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_documents_folder_id ON documents(folder_id);
                 CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(index_status);
+                CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash);
                 """
             )
 
@@ -318,3 +375,154 @@ class Database:
             config_exists=config_path.exists(),
             last_synced_at=last_synced_at,
         )
+
+    def list_documents(self, folder_id: int | None = None) -> list[DocumentRecord]:
+        if folder_id is None:
+            rows = self._conn.execute("SELECT * FROM documents ORDER BY id ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM documents WHERE folder_id = ? ORDER BY id ASC",
+                (folder_id,),
+            ).fetchall()
+        return [_row_to_document_record(row) for row in rows]
+
+    def get_document_by_id(self, doc_id: int) -> DocumentRecord | None:
+        row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        return _row_to_document_record(row) if row is not None else None
+
+    def get_document_by_path(self, file_path: Path | str) -> DocumentRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM documents WHERE file_path = ?",
+            (str(file_path),),
+        ).fetchone()
+        return _row_to_document_record(row) if row is not None else None
+
+    def insert_document(
+        self,
+        *,
+        folder_id: int,
+        file_path: Path,
+        mtime: float,
+        file_size: int,
+        content_hash: str | None = None,
+        index_status: IndexStatus = "pending",
+        skip_reason: str | None = None,
+        enrichment_status: EnrichmentStatus = "pending",
+    ) -> DocumentRecord:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO documents (
+                    folder_id, file_path, file_name, mtime, file_size,
+                    content_hash, index_status, skip_reason, enrichment_status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    folder_id,
+                    str(file_path),
+                    file_path.name,
+                    mtime,
+                    file_size,
+                    content_hash,
+                    index_status,
+                    skip_reason,
+                    enrichment_status,
+                    now,
+                    now,
+                ),
+            )
+            assert cur.lastrowid is not None
+            new_id = int(cur.lastrowid)
+
+        doc = self.get_document_by_id(new_id)
+        assert doc is not None
+        return doc
+
+    def relocate_document(
+        self,
+        doc_id: int,
+        *,
+        folder_id: int,
+        new_path: Path,
+        mtime: float,
+        file_size: int,
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET folder_id = ?, file_path = ?, file_name = ?,
+                    mtime = ?, file_size = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (folder_id, str(new_path), new_path.name, mtime, file_size, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def touch_document_stat(
+        self,
+        doc_id: int,
+        *,
+        mtime: float,
+        file_size: int,
+        content_hash: str | None = None,
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET mtime = ?, file_size = ?,
+                    content_hash = COALESCE(?, content_hash),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (mtime, file_size, content_hash, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def mark_document_modified(
+        self,
+        doc_id: int,
+        *,
+        mtime: float,
+        file_size: int,
+        content_hash: str | None,
+        index_status: IndexStatus = "pending",
+        skip_reason: str | None = None,
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET mtime = ?, file_size = ?, content_hash = ?,
+                    index_status = ?, skip_reason = ?,
+                    enrichment_status = 'pending', updated_at = ?
+                WHERE id = ?
+                """,
+                (mtime, file_size, content_hash, index_status, skip_reason, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def delete_documents(self, doc_ids: Sequence[int]) -> int:
+        if not doc_ids:
+            return 0
+        placeholders = ",".join("?" for _ in doc_ids)
+        with self._conn:
+            cur = self._conn.execute(
+                f"DELETE FROM documents WHERE id IN ({placeholders})",
+                list(doc_ids),
+            )
+            return int(cur.rowcount)
+
+    def update_folder_last_synced(self, folder_id: int, synced_at: str | None = None) -> None:
+        ts = synced_at if synced_at is not None else datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE watched_folders SET last_synced_at = ? WHERE id = ?",
+                (ts, folder_id),
+            )

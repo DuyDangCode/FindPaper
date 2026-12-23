@@ -207,3 +207,156 @@ def test_status_summary_aggregates_all_states(tmp_path: Path) -> None:
         assert summary.db_size_bytes > 0
         assert summary.config_exists is True
         assert isinstance(db._conn, sqlite3.Connection)
+
+
+def test_db_creates_content_hash_index(tmp_path: Path) -> None:
+    with Database(tmp_path / "findpaper.db") as db:
+        row = db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("idx_documents_content_hash",),
+        ).fetchone()
+        assert row is not None
+
+
+def test_document_crud_and_sync_helpers(tmp_path: Path) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder_a = db.add_folder(dir_a).folder
+        folder_b = db.add_folder(dir_b).folder
+
+        doc_a = db.insert_document(
+            folder_id=folder_a.id,
+            file_path=dir_a / "paper1.pdf",
+            mtime=100.0,
+            file_size=1024,
+            content_hash="hash1",
+        )
+        doc_b = db.insert_document(
+            folder_id=folder_b.id,
+            file_path=dir_b / "paper2.pdf",
+            mtime=200.0,
+            file_size=2048,
+            content_hash="hash2",
+            index_status="skipped",
+            skip_reason="file_too_large",
+        )
+
+        assert doc_a.file_name == "paper1.pdf"
+        assert doc_a.index_status == "pending"
+        assert doc_b.index_status == "skipped"
+        assert doc_b.skip_reason == "file_too_large"
+
+        assert len(db.list_documents()) == 2
+        assert [d.id for d in db.list_documents(folder_id=folder_a.id)] == [doc_a.id]
+        assert db.get_document_by_id(doc_a.id) == doc_a
+        assert db.get_document_by_path(dir_a / "paper1.pdf") == doc_a
+
+        # Populate metadata/LLM fields to verify relocate & touch preserve them
+        with db._conn:
+            db._conn.execute(
+                """
+                UPDATE documents
+                SET title = ?, llm_summary = ?, keywords = ?,
+                    index_status = 'indexed', enrichment_status = 'done'
+                WHERE id = ?
+                """,
+                ("Attention Is All You Need", "Transformer summary", "attention,nlp", doc_a.id),
+            )
+
+        relocated = db.relocate_document(
+            doc_a.id,
+            folder_id=folder_b.id,
+            new_path=dir_b / "renamed.pdf",
+            mtime=150.0,
+            file_size=1024,
+        )
+        assert relocated is not None
+        assert relocated.folder_id == folder_b.id
+        assert relocated.file_path == dir_b / "renamed.pdf"
+        assert relocated.file_name == "renamed.pdf"
+        assert relocated.title == "Attention Is All You Need"
+        assert relocated.llm_summary == "Transformer summary"
+        assert relocated.keywords == "attention,nlp"
+        assert relocated.content_hash == "hash1"
+        assert relocated.index_status == "indexed"
+        assert relocated.enrichment_status == "done"
+
+        touched = db.touch_document_stat(doc_a.id, mtime=160.0, file_size=1024)
+        assert touched is not None
+        assert touched.mtime == 160.0
+        assert touched.content_hash == "hash1"
+        assert touched.index_status == "indexed"
+        assert touched.enrichment_status == "done"
+
+        modified = db.mark_document_modified(
+            doc_a.id,
+            mtime=300.0,
+            file_size=4096,
+            content_hash="hash1_v2",
+        )
+        assert modified is not None
+        assert modified.mtime == 300.0
+        assert modified.file_size == 4096
+        assert modified.content_hash == "hash1_v2"
+        assert modified.index_status == "pending"
+        assert modified.enrichment_status == "pending"
+
+        assert db.delete_documents([]) == 0
+        assert db.delete_documents([doc_a.id, doc_b.id]) == 2
+        assert db.list_documents() == []
+
+
+def test_update_folder_last_synced(tmp_path: Path) -> None:
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    cfg_path = tmp_path / "config.toml"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder = db.add_folder(papers).folder
+        assert folder.last_synced_at is None
+
+        ts = "2026-12-22T09:00:00+00:00"
+        db.update_folder_last_synced(folder.id, synced_at=ts)
+
+        updated = db.get_folder_by_id(folder.id)
+        assert updated is not None
+        assert updated.last_synced_at == ts
+        assert db.get_status_summary(cfg_path).last_synced_at == ts
+
+
+def test_document_check_constraints_reject_invalid_values(tmp_path: Path) -> None:
+    papers = tmp_path / "papers"
+    papers.mkdir()
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder = db.add_folder(papers).folder
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.insert_document(
+                folder_id=folder.id,
+                file_path=papers / "neg.pdf",
+                mtime=1.0,
+                file_size=-1,
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.insert_document(
+                folder_id=folder.id,
+                file_path=papers / "bad_idx.pdf",
+                mtime=1.0,
+                file_size=100,
+                index_status="invalid",  # type: ignore[arg-type]
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.insert_document(
+                folder_id=folder.id,
+                file_path=papers / "bad_enrich.pdf",
+                mtime=1.0,
+                file_size=100,
+                enrichment_status="invalid",  # type: ignore[arg-type]
+            )

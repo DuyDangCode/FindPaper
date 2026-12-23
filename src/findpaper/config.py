@@ -46,6 +46,10 @@ class AppPaths:
         return self.data_dir / "vectors.faiss"
 
     @property
+    def sync_lock_path(self) -> Path:
+        return self.data_dir / "sync.lock"
+
+    @property
     def models_cache_dir(self) -> Path:
         return self.cache_dir / "models"
 
