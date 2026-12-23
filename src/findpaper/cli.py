@@ -22,12 +22,13 @@ from findpaper.db import (
 from findpaper.models import ModelLoadError, ModelManager
 from findpaper.search import HybridSearcher, SearchHit
 from findpaper.sync import SyncLockError, sync_folders
+from findpaper.tui import FindPaperApp
 from findpaper.vector_store import FaissVectorStore
 
 app = typer.Typer(
     name="findpaper",
     help="Tìm kiếm thông minh kho paper/tài liệu PDF cục bộ.",
-    no_args_is_help=True,
+    invoke_without_command=True,
 )
 
 _console = Console()
@@ -40,8 +41,18 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
+def _launch_tui(config: AppConfig, *, enable_sync: bool = True) -> None:
+    tui_app = FindPaperApp(
+        config=config,
+        model_manager=_create_model_manager(config),
+        enable_background_sync=enable_sync,
+    )
+    tui_app.run()
+
+
 @app.callback()
 def main(
+    ctx: typer.Context,
     version: bool = typer.Option(
         False,
         "--version",
@@ -51,7 +62,23 @@ def main(
         is_eager=True,
     ),
 ) -> None:
-    """FindPaper CLI."""
+    """FindPaper CLI & TUI."""
+    if ctx.invoked_subcommand is None:
+        _launch_tui(_load_config_or_exit())
+
+
+@app.command("tui")
+def tui_command(
+    sync: Annotated[
+        bool,
+        typer.Option(
+            "--sync/--no-sync",
+            help="Tự động đồng bộ nền khi mở giao diện TUI.",
+        ),
+    ] = True,
+) -> None:
+    """Mở giao diện TUI 2 cột của FindPaper."""
+    _launch_tui(_load_config_or_exit(), enable_sync=sync)
 
 
 def _load_config_or_exit() -> AppConfig:
