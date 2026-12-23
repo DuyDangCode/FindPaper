@@ -1035,3 +1035,80 @@ class Database:
             list(section_ids),
         ).fetchall()
         return {int(row["id"]): _row_to_document_section(row) for row in rows}
+
+    def list_enrichment_candidates(
+        self,
+        *,
+        folder_id: int | None = None,
+        include_errors: bool = True,
+        limit: int | None = None,
+    ) -> list[DocumentRecord]:
+        """Return indexed documents awaiting Phase 2 LLM enrichment."""
+        statuses = ("pending", "error") if include_errors else ("pending",)
+        status_placeholders = ",".join("?" for _ in statuses)
+        conditions = [
+            "index_status = 'indexed'",
+            f"enrichment_status IN ({status_placeholders})",
+        ]
+        params: list[object] = [*statuses]
+        if folder_id is not None:
+            conditions.append("folder_id = ?")
+            params.append(folder_id)
+
+        where_sql = " AND ".join(conditions)
+        sql = f"SELECT * FROM documents WHERE {where_sql} ORDER BY id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_document_record(row) for row in rows]
+
+    def save_enrichment_result(
+        self,
+        doc_id: int,
+        *,
+        llm_summary: str,
+        keywords: str,
+        section_content: str,
+    ) -> DocumentRecord | None:
+        """Persist LLM summary/keywords and upsert the llm_enrichment FTS5 section."""
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE documents
+                SET llm_summary = ?, keywords = ?, enrichment_status = 'done', updated_at = ?
+                WHERE id = ?
+                """,
+                (llm_summary, keywords, now, doc_id),
+            )
+            if cur.rowcount == 0:
+                return None
+
+            self._conn.execute(
+                """
+                INSERT INTO document_sections (
+                    document_id, section_type, content, char_count, updated_at
+                ) VALUES (?, 'llm_enrichment', ?, ?, ?)
+                ON CONFLICT(document_id, section_type) DO UPDATE SET
+                    content = excluded.content,
+                    char_count = excluded.char_count,
+                    updated_at = excluded.updated_at
+                """,
+                (doc_id, section_content, len(section_content), now),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def mark_enrichment_status(
+        self,
+        doc_id: int,
+        status: EnrichmentStatus,
+    ) -> DocumentRecord | None:
+        """Update enrichment_status for a document."""
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE documents SET enrichment_status = ?, updated_at = ? WHERE id = ?",
+                (status, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)

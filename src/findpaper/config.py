@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -89,11 +90,41 @@ class SearchConfig(BaseModel):
 class LLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["none", "openrouter", "ollama"] = "none"
+    provider: Literal["none", "openrouter", "ollama", "gemini"] = "none"
     model: str = ""
     base_url: str = ""
     api_key_env: str = "OPENROUTER_API_KEY"
     timeout_seconds: float = Field(default=4.0, gt=0.0)
+    enrich_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    enrich_requests_per_minute: int = Field(default=15, ge=1)
+    rerank_enabled: bool = True
+    rerank_top_k: int = Field(default=15, ge=1, le=50)
+
+    @property
+    def is_enabled(self) -> bool:
+        return self.provider != "none" and bool(self.model.strip())
+
+    @property
+    def resolved_api_key_env(self) -> str:
+        if self.provider == "gemini" and self.api_key_env == "OPENROUTER_API_KEY":
+            return "GEMINI_API_KEY"
+        return self.api_key_env
+
+    @property
+    def resolved_base_url(self) -> str:
+        custom = self.base_url.strip().rstrip("/")
+        if custom:
+            return custom
+        if self.provider == "openrouter":
+            return "https://openrouter.ai/api/v1"
+        if self.provider == "gemini":
+            return "https://generativelanguage.googleapis.com/v1beta/openai"
+        if self.provider == "ollama":
+            return "http://localhost:11434/v1"
+        return ""
+
+    def resolve_api_key(self) -> str | None:
+        return os.environ.get(self.resolved_api_key_env, "").strip() or None
 
 
 class AppConfig(BaseModel):
@@ -105,9 +136,35 @@ class AppConfig(BaseModel):
     paths: AppPaths = Field(default_factory=AppPaths.from_env)
 
 
+def _load_dotenv_file(path: Path) -> None:
+    """Load simple KEY=VALUE pairs from a .env file without overriding existing env vars."""
+    if not path.is_file():
+        return
+    with suppress(OSError):
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            raw_val = raw_val.strip()
+            if not key:
+                continue
+            if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+                raw_val = raw_val[1:-1]
+            os.environ.setdefault(key, raw_val)
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     """Load and validate configuration from TOML, falling back to defaults if missing."""
     paths = AppPaths.from_env()
+    _load_dotenv_file(paths.config_dir / ".env")
+    if config_path is None:
+        _load_dotenv_file(Path.cwd() / ".env")
     target_path = config_path if config_path is not None else paths.config_path
 
     if not target_path.exists():

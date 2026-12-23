@@ -19,9 +19,10 @@ from findpaper.db import (
     NestedFolderError,
     normalize_folder_path,
 )
+from findpaper.enricher import enrich_pending_documents
 from findpaper.models import ModelLoadError, ModelManager
 from findpaper.search import HybridSearcher, SearchHit
-from findpaper.sync import SyncLockError, sync_folders
+from findpaper.sync import SyncLockError, acquire_sync_lock, sync_folders
 from findpaper.tui import FindPaperApp
 from findpaper.vector_store import FaissVectorStore
 
@@ -467,6 +468,13 @@ def search_command(
             help="Chỉ tìm nhanh theo tên file/tiêu đề (không nạp model ONNX).",
         ),
     ] = False,
+    no_llm: Annotated[
+        bool,
+        typer.Option(
+            "--no-llm",
+            help="Tắt bước LLM Rerank, chỉ dùng Cross-Encoder local.",
+        ),
+    ] = False,
 ) -> None:
     """Tìm kiếm paper theo tên file và ngữ nghĩa lai Vi <-> En."""
     config = _load_config_or_exit()
@@ -489,6 +497,7 @@ def search_command(
                 top_k=top,
                 use_threshold=not no_threshold,
                 name_only=name_only,
+                use_llm_rerank=not no_llm,
             )
         except ModelLoadError as exc:
             _err_console.print(f"[red]✗[/red] {exc}")
@@ -518,4 +527,95 @@ def search_command(
         else:
             _console.print(f"Không tìm thấy tài liệu phù hợp cho: {query}")
 
-    _console.print(f"[dim]Thời gian tìm kiếm: {_format_duration_ms(response.elapsed_ms)}[/dim]")
+    footer = f"[dim]Thời gian tìm kiếm: {_format_duration_ms(response.elapsed_ms)}"
+    if response.llm_reranked:
+        footer += " · LLM rerank"
+    elif response.llm_fallback_reason:
+        footer += " · Fallback local (LLM lỗi/timeout)"
+    footer += "[/dim]"
+    _console.print(footer)
+
+
+@app.command("enrich")
+def enrich_command(
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            "-f",
+            help="Chỉ làm giàu tài liệu trong một thư mục cụ thể (ID hoặc đường dẫn).",
+        ),
+    ] = None,
+    limit: Annotated[
+        int | None,
+        typer.Option(
+            "--limit",
+            "-n",
+            min=1,
+            help="Giới hạn số tài liệu xử lý trong lượt chạy này.",
+        ),
+    ] = None,
+    retry_errors: Annotated[
+        bool,
+        typer.Option(
+            "--retry-errors/--no-retry-errors",
+            help="Thử lại các tài liệu từng lỗi LLM ở phiên trước.",
+        ),
+    ] = True,
+    index: Annotated[
+        bool,
+        typer.Option(
+            "--index/--no-index",
+            help="Cập nhật vector FAISS cho các section mới sau khi enrich.",
+        ),
+    ] = True,
+) -> None:
+    """Chạy Pha 2: làm giàu Metadata (tóm tắt + từ khóa) bằng Optional LLM."""
+    config = _load_config_or_exit()
+    if not config.llm.is_enabled:
+        _err_console.print(
+            "[red]✗[/red] LLM chưa được bật trong cấu hình. "
+            "Hãy cấu hình [bold][llm][/bold] "
+            "(provider = 'openrouter', 'gemini', hoặc 'ollama', model = '...') "
+            f"trong {config.paths.config_path}."
+        )
+        raise typer.Exit(code=1)
+
+    model_manager = _create_model_manager(config)
+    with Database(config.paths.db_path) as db:
+        folder_id: int | None = None
+        if folder is not None:
+            try:
+                folder_id = _resolve_folder_id(db, folder)
+            except FolderNotFoundError as exc:
+                _err_console.print(f"[red]✗[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+        try:
+            with acquire_sync_lock(config.paths.sync_lock_path):
+                report = enrich_pending_documents(
+                    db,
+                    config,
+                    folder_id=folder_id,
+                    limit=limit,
+                    include_errors=retry_errors,
+                    reindex_vectors=index,
+                    embedder_factory=model_manager.get_embedder if index else None,
+                )
+        except SyncLockError as exc:
+            _err_console.print(f"[yellow]![/yellow] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    table = Table(title="Kết quả LLM Metadata Enrichment", show_header=False)
+    table.add_column("Mục", style="bold")
+    table.add_column("Giá trị")
+    table.add_row("Đã làm giàu", str(report.enriched))
+    table.add_row("Bỏ qua", str(report.skipped))
+    table.add_row("Lỗi", str(report.errors))
+    table.add_row("Còn chờ", str(report.remaining_pending))
+    if index:
+        table.add_row("Vector FAISS mới", str(report.reindexed_vectors))
+    if report.stopped_reason:
+        table.add_row("Lý do dừng", report.stopped_reason)
+    table.add_row("Thời gian", _format_duration_ms(report.duration_ms))
+    _console.print(table)

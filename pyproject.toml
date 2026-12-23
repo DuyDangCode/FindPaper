@@ -9,6 +9,7 @@ description = "Local bilingual (Vi <-> En) smart PDF paper search CLI/TUI for Ub
 requires-python = ">=3.11"
 dependencies = [
     "faiss-cpu>=1.9.0",
+    "httpx>=0.29.0",
     "huggingface-hub>=0.27.0",
     "numpy>=2.0.0",
     "onnxruntime>=1.20.0",

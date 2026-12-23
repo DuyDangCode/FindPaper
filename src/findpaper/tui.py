@@ -14,10 +14,11 @@ from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
 
 from findpaper.config import AppConfig
 from findpaper.db import Database, DocumentRecord, WatchedFolder
+from findpaper.enricher import enrich_pending_documents
 from findpaper.models import EmbeddingModel, ModelLoadError, ModelManager, RerankerModel
 from findpaper.opener import OpenPdfError, open_pdf
 from findpaper.search import HybridSearcher, SearchResponse
-from findpaper.sync import SyncLockError, run_fast_sync, sync_folders
+from findpaper.sync import SyncLockError, acquire_sync_lock, run_fast_sync, sync_folders
 
 
 def format_metadata_preview(doc: DocumentRecord) -> str:
@@ -134,6 +135,7 @@ class FindPaperApp(App[None]):
         reranker: RerankerModel | None = None,
         opener: Callable[[Path], None] = open_pdf,
         enable_background_sync: bool = True,
+        enable_background_enrich: bool = True,
         preload_models: bool = True,
     ) -> None:
         super().__init__()
@@ -143,6 +145,7 @@ class FindPaperApp(App[None]):
         self._reranker = reranker
         self._opener = opener
         self._enable_background_sync = enable_background_sync
+        self._enable_background_enrich = enable_background_enrich
         self._preload_models = preload_models
 
         self._use_threshold = True
@@ -189,6 +192,8 @@ class FindPaperApp(App[None]):
             self._preload_models_worker()
         if self._enable_background_sync:
             self._background_sync_worker()
+        elif self._enable_background_enrich and self.config.llm.is_enabled:
+            self._background_enrich_worker()
 
     def _reload_folders(self) -> None:
         with Database(self.config.paths.db_path) as db:
@@ -352,6 +357,8 @@ class FindPaperApp(App[None]):
             )
 
         meta_prefix = f"{len(items)} kết quả ({response.elapsed_ms:.0f} ms)"
+        if response.llm_reranked:
+            meta_prefix += " · LLM"
         self._populate_results(items, meta_prefix=meta_prefix, empty_preview=empty_msg)
         if items:
             self.query_one("#results-list", ListView).focus()
@@ -401,6 +408,8 @@ class FindPaperApp(App[None]):
             self.call_from_thread(self._refresh_after_sync)
 
         if not fast.has_background_work:
+            if self._enable_background_enrich and self.config.llm.is_enabled:
+                self.call_from_thread(self._background_enrich_worker)
             return
 
         self.call_from_thread(self._set_status, "Đang đồng bộ nền...")
@@ -422,8 +431,34 @@ class FindPaperApp(App[None]):
                 self._set_status,
                 f"Đồng bộ nền xong (+{extracted} tài liệu)",
             )
+            if self._enable_background_enrich and self.config.llm.is_enabled:
+                self.call_from_thread(self._background_enrich_worker)
         except (SyncLockError, ModelLoadError) as exc:
             self.call_from_thread(self._set_status, f"Đồng bộ nền tạm dừng: {exc}")
+
+    @work(thread=True, exclusive=True, group="bg_enrich")
+    def _background_enrich_worker(self) -> None:
+        try:
+            with (
+                acquire_sync_lock(self.config.paths.sync_lock_path),
+                Database(self.config.paths.db_path) as db,
+            ):
+                report = enrich_pending_documents(
+                    db,
+                    self.config,
+                    embedder_factory=self._model_manager.get_embedder,
+                )
+        except SyncLockError:
+            return
+
+        if report.enriched > 0:
+            self.call_from_thread(self._refresh_after_sync)
+            self.call_from_thread(
+                self._set_status,
+                f"LLM đã làm giàu +{report.enriched} tài liệu",
+            )
+        elif report.stopped_reason == "rate_limited":
+            self.call_from_thread(self._set_status, "LLM tạm dừng do giới hạn 429")
 
     def _refresh_after_sync(self) -> None:
         self._reload_folders()

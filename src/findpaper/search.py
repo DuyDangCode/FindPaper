@@ -9,6 +9,7 @@ from typing import Literal
 
 from findpaper.config import AppConfig
 from findpaper.db import Database, DocumentRecord, DocumentSectionRecord
+from findpaper.llm_reranker import LLMReranker
 from findpaper.models import EmbeddingModel, ModelManager, RerankerModel
 from findpaper.vector_store import FaissVectorStore
 
@@ -33,6 +34,8 @@ class SearchResponse:
     filtered_out_count: int = 0
     threshold: float | None = None
     elapsed_ms: float = 0.0
+    llm_reranked: bool = False
+    llm_fallback_reason: str | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -121,6 +124,7 @@ class HybridSearcher:
         embedder: EmbeddingModel | None = None,
         reranker: RerankerModel | None = None,
         model_manager: ModelManager | None = None,
+        llm_reranker: LLMReranker | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -128,6 +132,7 @@ class HybridSearcher:
         self._embedder = embedder
         self._reranker = reranker
         self._model_manager = model_manager
+        self._llm_reranker = llm_reranker
 
     def _get_vector_store(self) -> FaissVectorStore:
         if self._vector_store is None:
@@ -156,6 +161,7 @@ class HybridSearcher:
         top_k: int = 10,
         use_threshold: bool = True,
         name_only: bool = False,
+        use_llm_rerank: bool = True,
     ) -> SearchResponse:
         start = time.perf_counter()
         cleaned = query.strip()
@@ -256,6 +262,8 @@ class HybridSearcher:
 
         semantic_matches: list[SearchHit] = []
         filtered_out_count = 0
+        llm_reranked = False
+        llm_fallback_reason: str | None = None
 
         if candidate_ids:
             docs_by_id = self.db.get_documents_by_ids(candidate_ids)
@@ -275,6 +283,16 @@ class HybridSearcher:
                     zip(valid_docs, rerank_scores, strict=True),
                     key=lambda item: (-item[1], item[0].file_name.lower()),
                 )
+                if use_llm_rerank and (
+                    self._llm_reranker is not None
+                    or (self.config.llm.is_enabled and self.config.llm.rerank_enabled)
+                ):
+                    llm_reranker = self._llm_reranker or LLMReranker(self.config.llm)
+                    outcome = llm_reranker.rerank(cleaned, scored_pairs)
+                    scored_pairs = list(outcome.scored_docs)
+                    llm_reranked = outcome.used_llm
+                    llm_fallback_reason = outcome.fallback_reason
+
                 for doc, score in scored_pairs:
                     if threshold is not None and score < threshold:
                         filtered_out_count += 1
@@ -295,4 +313,6 @@ class HybridSearcher:
             filtered_out_count=filtered_out_count,
             threshold=threshold,
             elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            llm_reranked=llm_reranked,
+            llm_fallback_reason=llm_fallback_reason,
         )

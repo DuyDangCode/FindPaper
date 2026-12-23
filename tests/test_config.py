@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from findpaper.config import AppPaths, ConfigError, load_config
+from findpaper.config import AppPaths, ConfigError, _load_dotenv_file, load_config
 
 
 def _clear_xdg_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,3 +133,59 @@ def test_load_config_invalid_values(tmp_path: Path, toml_content: str) -> None:
 
     with pytest.raises(ConfigError, match="Cấu hình không hợp lệ"):
         load_config(cfg_file)
+
+
+def test_llm_config_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _clear_xdg_env(monkeypatch)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    default_cfg = load_config()
+    assert not default_cfg.llm.is_enabled
+    assert default_cfg.llm.resolved_base_url == ""
+
+    cfg_file = tmp_path / "llm.toml"
+    cfg_file.write_text(
+        '[llm]\nprovider = "openrouter"\nmodel = "meta-llama/llama-3.3-70b-instruct:free"\n',
+        encoding="utf-8",
+    )
+    openrouter_cfg = load_config(cfg_file)
+    assert openrouter_cfg.llm.is_enabled
+    assert openrouter_cfg.llm.resolved_base_url == "https://openrouter.ai/api/v1"
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    assert openrouter_cfg.llm.resolve_api_key() == "test-key-123"
+
+    gemini_file = tmp_path / "gemini.toml"
+    gemini_file.write_text(
+        '[llm]\nprovider = "gemini"\nmodel = "gemini-2.5-flash"\n',
+        encoding="utf-8",
+    )
+    gemini_cfg = load_config(gemini_file)
+    assert gemini_cfg.llm.is_enabled
+    assert (
+        gemini_cfg.llm.resolved_base_url
+        == "https://generativelanguage.googleapis.com/v1beta/openai"
+    )
+    assert gemini_cfg.llm.resolved_api_key_env == "GEMINI_API_KEY"
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key-456")
+    assert gemini_cfg.llm.resolve_api_key() == "gem-key-456"
+
+
+def test_load_dotenv_file_parses_and_respects_existing_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("FP_TEST_KEY_1", raising=False)
+    monkeypatch.setenv("FP_TEST_EXISTING", "from-shell")
+
+    fixture = tmp_path / "dotenv_fixture"
+    fixture.write_text(
+        '# comment\n\nFP_TEST_KEY_1=val1\nexport FP_TEST_QUOTED="hello world"\n'
+        "FP_TEST_EXISTING=from-file\n",
+        encoding="utf-8",
+    )
+    _load_dotenv_file(fixture)
+
+    assert os.environ.get("FP_TEST_KEY_1") == "val1"
+    assert os.environ.get("FP_TEST_QUOTED") == "hello world"
+    assert os.environ.get("FP_TEST_EXISTING") == "from-shell"
