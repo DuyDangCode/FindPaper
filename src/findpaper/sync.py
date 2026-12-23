@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 from findpaper.db import Database, DocumentRecord, FolderNotFoundError, WatchedFolder
+from findpaper.extractor import extract_pending_document
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,14 @@ def compute_file_hash(file_path: Path, *, chunk_size: int = _HASH_CHUNK_SIZE) ->
 
 
 @dataclass(frozen=True, slots=True)
+class ExtractionSummary:
+    extracted_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    errors: tuple[tuple[Path, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class SyncReport:
     scanned_folders: tuple[WatchedFolder, ...]
     missing_folders: tuple[WatchedFolder, ...]
@@ -117,6 +126,7 @@ class SyncReport:
     unchanged_count: int
     duration_ms: float
     read_errors: tuple[tuple[Path, str], ...] = ()
+    extraction: ExtractionSummary | None = None
 
     @property
     def pending_documents(self) -> tuple[DocumentRecord, ...]:
@@ -276,6 +286,65 @@ def apply_sync_diff(
     )
 
 
+def extract_pending_documents(
+    db: Database,
+    *,
+    max_pages: int = 30,
+    max_file_size_mb: int | None = None,
+    folder_id: int | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> ExtractionSummary:
+    """Extract all pending documents in SQLite without aborting on per-file errors."""
+    pending_docs = db.list_pending_documents(folder_id=folder_id)
+    total = len(pending_docs)
+    extracted_count = 0
+    skipped_count = 0
+    error_count = 0
+    errors: list[tuple[Path, str]] = []
+
+    for idx, doc in enumerate(pending_docs, start=1):
+        try:
+            result = extract_pending_document(
+                db,
+                doc,
+                max_pages=max_pages,
+                max_file_size_mb=max_file_size_mb,
+            )
+            if result.is_ok:
+                extracted_count += 1
+            elif result.is_skipped:
+                skipped_count += 1
+            else:
+                error_count += 1
+                errors.append(
+                    (
+                        doc.file_path,
+                        result.error_message or result.error_reason or "extraction_failed",
+                    )
+                )
+        except Exception as exc:
+            error_count += 1
+            errors.append((doc.file_path, str(exc)))
+            db.mark_document_error(doc.id, error_reason="extraction_failed")
+
+        if on_progress is not None:
+            on_progress(
+                SyncProgress(
+                    phase="processing",
+                    completed=idx,
+                    total=total,
+                    current_path=doc.file_path,
+                )
+            )
+
+    return ExtractionSummary(
+        extracted_count=extracted_count,
+        skipped_count=skipped_count,
+        error_count=error_count,
+        errors=tuple(errors),
+    )
+
+
 def sync_folders(
     db: Database,
     *,
@@ -284,11 +353,38 @@ def sync_folders(
     folder_id: int | None = None,
     lock_timeout: float = 0.0,
     mtime_tolerance: float = 1e-6,
+    extract: bool = False,
+    max_pages: int = 30,
 ) -> SyncReport:
     """Acquire the sync lock, compute diff, and apply incremental updates to SQLite."""
     with acquire_sync_lock(lock_path, timeout=lock_timeout):
         diff = compute_sync_diff(db, folder_id=folder_id, mtime_tolerance=mtime_tolerance)
-        return apply_sync_diff(db, diff, max_file_size_mb=max_file_size_mb)
+        report = apply_sync_diff(db, diff, max_file_size_mb=max_file_size_mb)
+        if not extract:
+            return report
+
+        extract_start = time.perf_counter()
+        extraction = extract_pending_documents(
+            db,
+            max_pages=max_pages,
+            max_file_size_mb=max_file_size_mb,
+            folder_id=folder_id,
+        )
+        extract_ms = (time.perf_counter() - extract_start) * 1000.0
+        return SyncReport(
+            scanned_folders=report.scanned_folders,
+            missing_folders=report.missing_folders,
+            added=report.added,
+            modified=report.modified,
+            touched=report.touched,
+            renamed=report.renamed,
+            deleted=report.deleted,
+            skipped=report.skipped,
+            unchanged_count=report.unchanged_count,
+            duration_ms=report.duration_ms + extract_ms,
+            read_errors=report.read_errors,
+            extraction=extraction,
+        )
 
 
 def scan_folder_pdfs(folder: WatchedFolder) -> list[DiskFile]:

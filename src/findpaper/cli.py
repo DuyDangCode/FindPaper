@@ -241,6 +241,13 @@ def sync_command(
             help="Chỉ đồng bộ một thư mục cụ thể theo ID hoặc đường dẫn.",
         ),
     ] = None,
+    extract: Annotated[
+        bool,
+        typer.Option(
+            "--extract/--no-extract",
+            help="Trích xuất nội dung PDF cho các tài liệu pending sau khi quét diff.",
+        ),
+    ] = True,
 ) -> None:
     """Đồng bộ tăng dần các thư mục PDF với chỉ mục SQLite."""
     config = _load_config_or_exit()
@@ -266,6 +273,8 @@ def sync_command(
                 lock_path=config.paths.sync_lock_path,
                 max_file_size_mb=config.indexing.max_file_size_mb,
                 folder_id=folder_id,
+                extract=extract,
+                max_pages=config.indexing.max_pages,
             )
         except SyncLockError as exc:
             _err_console.print(f"[yellow]![/yellow] {exc}")
@@ -280,6 +289,9 @@ def sync_command(
         )
     for err_path, err_msg in report.read_errors:
         _err_console.print(f"[yellow]![/yellow] Không thể đọc file {err_path}: {err_msg}")
+    if report.extraction is not None:
+        for err_path, err_msg in report.extraction.errors:
+            _err_console.print(f"[yellow]![/yellow] Lỗi trích xuất {err_path}: {err_msg}")
 
     scanned_text = str(len(report.scanned_folders))
     if report.missing_folders:
@@ -300,11 +312,17 @@ def sync_command(
         table.add_row("Chỉ đổi mtime", str(len(report.touched)))
     if report.read_errors:
         table.add_row("Lỗi đọc file", str(len(report.read_errors)))
+    if report.extraction is not None:
+        table.add_row("Đã trích xuất", str(report.extraction.extracted_count))
+        if report.extraction.skipped_count:
+            table.add_row("Bỏ qua (trích xuất)", str(report.extraction.skipped_count))
+        if report.extraction.error_count:
+            table.add_row("Lỗi trích xuất", str(report.extraction.error_count))
     table.add_row("Thời gian", _format_duration_ms(report.duration_ms))
 
     _console.print(table)
 
-    if report.pending_documents:
+    if not extract and report.pending_documents:
         _console.print(
             f"[dim]Có {len(report.pending_documents)} tài liệu ở trạng thái pending "
             "chờ trích xuất/đánh chỉ mục.[/dim]"
