@@ -9,6 +9,7 @@ description = "Local bilingual (Vi <-> En) smart PDF paper search CLI/TUI for Ub
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.10.0",
+    "pymupdf>=2.3",
     "typer>=0.15.0",
 ]
 

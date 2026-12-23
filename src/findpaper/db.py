@@ -10,6 +10,15 @@ from typing import Literal
 
 IndexStatus = Literal["pending", "indexed", "skipped", "error"]
 EnrichmentStatus = Literal["pending", "done", "error", "skipped"]
+SectionType = Literal[
+    "title_meta",
+    "abstract",
+    "conclusion",
+    "middle_filtered",
+    "llm_enrichment",
+    "fallback_head",
+    "fallback_tail",
+]
 
 
 class FolderError(Exception):
@@ -90,6 +99,22 @@ class DocumentRecord:
     skip_reason: str | None
     enrichment_status: str
     created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentSectionInput:
+    section_type: SectionType
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentSectionRecord:
+    id: int
+    document_id: int
+    section_type: str
+    content: str
+    char_count: int
     updated_at: str
 
 
@@ -178,6 +203,17 @@ def _row_to_document_record(row: sqlite3.Row) -> DocumentRecord:
     )
 
 
+def _row_to_document_section(row: sqlite3.Row) -> DocumentSectionRecord:
+    return DocumentSectionRecord(
+        id=int(row["id"]),
+        document_id=int(row["document_id"]),
+        section_type=str(row["section_type"]),
+        content=str(row["content"]),
+        char_count=int(row["char_count"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
 class Database:
     """SQLite storage layer for watched folders and indexed PDF metadata."""
 
@@ -240,6 +276,29 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_documents_folder_id ON documents(folder_id);
                 CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(index_status);
                 CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash);
+
+                CREATE TABLE IF NOT EXISTS document_sections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL,
+                    section_type TEXT NOT NULL
+                        CHECK (section_type IN (
+                            'title_meta',
+                            'abstract',
+                            'conclusion',
+                            'middle_filtered',
+                            'llm_enrichment',
+                            'fallback_head',
+                            'fallback_tail'
+                        )),
+                    content TEXT NOT NULL,
+                    char_count INTEGER NOT NULL CHECK (char_count >= 0),
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                    UNIQUE (document_id, section_type)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_document_sections_doc_id
+                    ON document_sections(document_id);
                 """
             )
 
@@ -386,6 +445,26 @@ class Database:
             ).fetchall()
         return [_row_to_document_record(row) for row in rows]
 
+    def list_pending_documents(self, folder_id: int | None = None) -> list[DocumentRecord]:
+        if folder_id is None:
+            rows = self._conn.execute(
+                "SELECT * FROM documents WHERE index_status = 'pending' ORDER BY id ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM documents WHERE index_status = 'pending' AND folder_id = ? "
+                "ORDER BY id ASC",
+                (folder_id,),
+            ).fetchall()
+        return [_row_to_document_record(row) for row in rows]
+
+    def get_document_sections(self, doc_id: int) -> list[DocumentSectionRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM document_sections WHERE document_id = ? ORDER BY id ASC",
+            (doc_id,),
+        ).fetchall()
+        return [_row_to_document_section(row) for row in rows]
+
     def get_document_by_id(self, doc_id: int) -> DocumentRecord | None:
         row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return _row_to_document_record(row) if row is not None else None
@@ -497,6 +576,10 @@ class Database:
         now = datetime.now(UTC).isoformat()
         with self._conn:
             self._conn.execute(
+                "DELETE FROM document_sections WHERE document_id = ?",
+                (doc_id,),
+            )
+            self._conn.execute(
                 """
                 UPDATE documents
                 SET mtime = ?, file_size = ?, content_hash = ?,
@@ -505,6 +588,119 @@ class Database:
                 WHERE id = ?
                 """,
                 (mtime, file_size, content_hash, index_status, skip_reason, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def save_extraction_result(
+        self,
+        doc_id: int,
+        *,
+        total_pages: int | None,
+        title: str | None,
+        authors: str | None,
+        year: int | None,
+        abstract: str | None,
+        conclusion: str | None,
+        sections: Sequence[DocumentSectionInput],
+        index_status: IndexStatus = "indexed",
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE documents
+                SET total_pages = ?, title = ?, authors = ?, year = ?,
+                    abstract = ?, conclusion = ?, index_status = ?,
+                    skip_reason = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    total_pages,
+                    title,
+                    authors,
+                    year,
+                    abstract,
+                    conclusion,
+                    index_status,
+                    now,
+                    doc_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+
+            self._conn.execute(
+                "DELETE FROM document_sections "
+                "WHERE document_id = ? AND section_type != 'llm_enrichment'",
+                (doc_id,),
+            )
+            for section in sections:
+                if not section.content.strip():
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO document_sections (
+                        document_id, section_type, content, char_count, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(document_id, section_type) DO UPDATE SET
+                        content = excluded.content,
+                        char_count = excluded.char_count,
+                        updated_at = excluded.updated_at
+                    """,
+                    (doc_id, section.section_type, section.content, len(section.content), now),
+                )
+        return self.get_document_by_id(doc_id)
+
+    def mark_document_skipped(
+        self,
+        doc_id: int,
+        *,
+        skip_reason: str,
+        total_pages: int | None = None,
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM document_sections WHERE document_id = ?",
+                (doc_id,),
+            )
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET total_pages = COALESCE(?, total_pages),
+                    index_status = 'skipped',
+                    skip_reason = ?,
+                    enrichment_status = 'skipped',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (total_pages, skip_reason, now, doc_id),
+            )
+        return self.get_document_by_id(doc_id)
+
+    def mark_document_error(
+        self,
+        doc_id: int,
+        *,
+        error_reason: str,
+        total_pages: int | None = None,
+    ) -> DocumentRecord | None:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM document_sections WHERE document_id = ?",
+                (doc_id,),
+            )
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET total_pages = COALESCE(?, total_pages),
+                    index_status = 'error',
+                    skip_reason = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (total_pages, error_reason, now, doc_id),
             )
         return self.get_document_by_id(doc_id)
 

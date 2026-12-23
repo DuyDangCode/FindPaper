@@ -7,6 +7,7 @@ import pytest
 
 from findpaper.db import (
     Database,
+    DocumentSectionInput,
     FolderAlreadyWatchedError,
     FolderNotFoundError,
     InvalidFolderError,
@@ -360,3 +361,175 @@ def test_document_check_constraints_reject_invalid_values(tmp_path: Path) -> Non
                 file_size=100,
                 enrichment_status="invalid",  # type: ignore[arg-type]
             )
+
+
+def test_db_creates_document_sections_table_and_index(tmp_path: Path) -> None:
+    with Database(tmp_path / "findpaper.db") as db:
+        table = db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            ("document_sections",),
+        ).fetchone()
+        idx = db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("idx_document_sections_doc_id",),
+        ).fetchone()
+        assert table is not None
+        assert idx is not None
+
+
+def test_save_extraction_result_and_preserve_llm_enrichment(tmp_path: Path) -> None:
+    papers = tmp_path / "papers"
+    papers.mkdir()
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder = db.add_folder(papers).folder
+        doc = db.insert_document(
+            folder_id=folder.id,
+            file_path=papers / "paper.pdf",
+            mtime=1.0,
+            file_size=1024,
+            content_hash="abc",
+            skip_reason="old_reason",
+        )
+
+        # Seed an existing llm_enrichment section to ensure Phase 1 re-extraction keeps it
+        with db._conn:
+            db._conn.execute(
+                """
+                INSERT INTO document_sections (
+                    document_id, section_type, content, char_count, updated_at
+                ) VALUES (?, 'llm_enrichment', 'LLM summary', 11, '2026-12-23T00:00:00+00:00')
+                """,
+                (doc.id,),
+            )
+
+        updated = db.save_extraction_result(
+            doc.id,
+            total_pages=10,
+            title="Attention Is All You Need",
+            authors="Vaswani et al.",
+            year=2017,
+            abstract="We propose a new simple network architecture.",
+            conclusion="The Transformer is faster.",
+            sections=[
+                DocumentSectionInput("title_meta", "Attention Is All You Need"),
+                DocumentSectionInput("abstract", "We propose a new simple network architecture."),
+                DocumentSectionInput("conclusion", "   "),  # blank should be ignored
+            ],
+        )
+        assert updated is not None
+        assert updated.total_pages == 10
+        assert updated.title == "Attention Is All You Need"
+        assert updated.authors == "Vaswani et al."
+        assert updated.year == 2017
+        assert updated.index_status == "indexed"
+        assert updated.skip_reason is None
+
+        sections = db.get_document_sections(doc.id)
+        by_type = {s.section_type: s for s in sections}
+        assert set(by_type) == {"llm_enrichment", "title_meta", "abstract"}
+        assert by_type["title_meta"].char_count == len("Attention Is All You Need")
+
+        # Unknown doc_id returns None
+        assert (
+            db.save_extraction_result(
+                9999,
+                total_pages=1,
+                title="X",
+                authors=None,
+                year=None,
+                abstract=None,
+                conclusion=None,
+                sections=[],
+            )
+            is None
+        )
+
+
+def test_mark_skipped_error_modified_and_pending_queries(tmp_path: Path) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder_a = db.add_folder(dir_a).folder
+        folder_b = db.add_folder(dir_b).folder
+
+        doc1 = db.insert_document(
+            folder_id=folder_a.id, file_path=dir_a / "1.pdf", mtime=1.0, file_size=100
+        )
+        doc2 = db.insert_document(
+            folder_id=folder_b.id, file_path=dir_b / "2.pdf", mtime=1.0, file_size=100
+        )
+
+        assert [d.id for d in db.list_pending_documents()] == [doc1.id, doc2.id]
+        assert [d.id for d in db.list_pending_documents(folder_id=folder_a.id)] == [doc1.id]
+
+        db.save_extraction_result(
+            doc1.id,
+            total_pages=5,
+            title="Doc 1",
+            authors=None,
+            year=2025,
+            abstract=None,
+            conclusion=None,
+            sections=[DocumentSectionInput("fallback_head", "Some head text")],
+        )
+        assert len(db.get_document_sections(doc1.id)) == 1
+        assert [d.id for d in db.list_pending_documents()] == [doc2.id]
+
+        # mark_document_modified clears old sections
+        db.mark_document_modified(
+            doc1.id, mtime=2.0, file_size=200, content_hash="new_hash"
+        )
+        assert db.get_document_sections(doc1.id) == []
+
+        skipped = db.mark_document_skipped(
+            doc1.id, skip_reason="too_many_pages", total_pages=45
+        )
+        assert skipped is not None
+        assert skipped.index_status == "skipped"
+        assert skipped.enrichment_status == "skipped"
+        assert skipped.skip_reason == "too_many_pages"
+        assert skipped.total_pages == 45
+
+        errored = db.mark_document_error(doc2.id, error_reason="corrupt_pdf")
+        assert errored is not None
+        assert errored.index_status == "error"
+        assert errored.skip_reason == "corrupt_pdf"
+
+
+def test_document_sections_check_constraint_and_cascade_delete(tmp_path: Path) -> None:
+    papers = tmp_path / "papers"
+    papers.mkdir()
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder = db.add_folder(papers).folder
+        doc = db.insert_document(
+            folder_id=folder.id, file_path=papers / "p.pdf", mtime=1.0, file_size=100
+        )
+
+        with pytest.raises(sqlite3.IntegrityError), db._conn:
+            db._conn.execute(
+                """
+                INSERT INTO document_sections (
+                    document_id, section_type, content, char_count, updated_at
+                ) VALUES (?, 'invalid_type', 'abc', 3, '2026-12-23T00:00:00+00:00')
+                """,
+                (doc.id,),
+            )
+
+        db.save_extraction_result(
+            doc.id,
+            total_pages=2,
+            title="Title",
+            authors=None,
+            year=None,
+            abstract=None,
+            conclusion=None,
+            sections=[DocumentSectionInput("title_meta", "Title")],
+        )
+        assert len(db.get_document_sections(doc.id)) == 1
+        db.delete_documents([doc.id])
+        assert db.get_document_sections(doc.id) == []
