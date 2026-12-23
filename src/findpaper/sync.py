@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import os
 import time
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from findpaper.db import Database, DocumentRecord, FolderNotFoundError, WatchedFolder
@@ -81,6 +84,190 @@ class SyncDiff:
     @property
     def has_changes(self) -> bool:
         return bool(self.candidates_added or self.candidates_modified or self.candidates_deleted)
+
+
+_HASH_CHUNK_SIZE = 65536
+SKIP_REASON_FILE_TOO_LARGE = "file_too_large"
+
+
+def compute_file_hash(file_path: Path, *, chunk_size: int = _HASH_CHUNK_SIZE) -> str:
+    """Compute SHA-256 hex digest of a file in fixed-size chunks."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as f:
+        while chunk := f.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class SyncReport:
+    scanned_folders: tuple[WatchedFolder, ...]
+    missing_folders: tuple[WatchedFolder, ...]
+    added: tuple[DocumentRecord, ...]
+    modified: tuple[DocumentRecord, ...]
+    touched: tuple[DocumentRecord, ...]
+    renamed: tuple[DocumentRecord, ...]
+    deleted: tuple[DocumentRecord, ...]
+    skipped: tuple[DocumentRecord, ...]
+    unchanged_count: int
+    duration_ms: float
+
+    @property
+    def pending_documents(self) -> tuple[DocumentRecord, ...]:
+        return tuple(
+            doc for doc in (*self.added, *self.modified) if doc.index_status == "pending"
+        )
+
+
+def apply_sync_diff(
+    db: Database,
+    diff: SyncDiff,
+    *,
+    max_file_size_mb: int = 50,
+) -> SyncReport:
+    """Apply a computed SyncDiff to SQLite, detecting renames/moves via SHA-256."""
+    start = time.perf_counter()
+    max_file_size_bytes = max_file_size_mb * 1024 * 1024
+
+    deleted_by_hash: dict[str, deque[DocumentRecord]] = defaultdict(deque)
+    for doc in diff.candidates_deleted:
+        if doc.content_hash is not None:
+            deleted_by_hash[doc.content_hash].append(doc)
+
+    matched_deleted_ids: set[int] = set()
+    added: list[DocumentRecord] = []
+    modified: list[DocumentRecord] = []
+    touched: list[DocumentRecord] = []
+    renamed: list[DocumentRecord] = []
+    skipped: list[DocumentRecord] = []
+
+    for disk_file in diff.candidates_added:
+        if disk_file.file_size > max_file_size_bytes:
+            skipped.append(
+                db.insert_document(
+                    folder_id=disk_file.folder_id,
+                    file_path=disk_file.file_path,
+                    mtime=disk_file.mtime,
+                    file_size=disk_file.file_size,
+                    content_hash=None,
+                    index_status="skipped",
+                    skip_reason=SKIP_REASON_FILE_TOO_LARGE,
+                    enrichment_status="skipped",
+                )
+            )
+            continue
+
+        try:
+            file_hash = compute_file_hash(disk_file.file_path)
+        except OSError:
+            continue
+
+        matches = deleted_by_hash.get(file_hash)
+        if matches:
+            old_doc = matches.popleft()
+            matched_deleted_ids.add(old_doc.id)
+            relocated = db.relocate_document(
+                old_doc.id,
+                folder_id=disk_file.folder_id,
+                new_path=disk_file.file_path,
+                mtime=disk_file.mtime,
+                file_size=disk_file.file_size,
+            )
+            if relocated is not None:
+                renamed.append(relocated)
+        else:
+            added.append(
+                db.insert_document(
+                    folder_id=disk_file.folder_id,
+                    file_path=disk_file.file_path,
+                    mtime=disk_file.mtime,
+                    file_size=disk_file.file_size,
+                    content_hash=file_hash,
+                    index_status="pending",
+                    enrichment_status="pending",
+                )
+            )
+
+    for cand in diff.candidates_modified:
+        disk_file = cand.disk_file
+        existing = cand.existing
+        if disk_file.file_size > max_file_size_bytes:
+            updated = db.mark_document_modified(
+                existing.id,
+                mtime=disk_file.mtime,
+                file_size=disk_file.file_size,
+                content_hash=None,
+                index_status="skipped",
+                skip_reason=SKIP_REASON_FILE_TOO_LARGE,
+            )
+            if updated is not None:
+                skipped.append(updated)
+            continue
+
+        try:
+            new_hash = compute_file_hash(disk_file.file_path)
+        except OSError:
+            continue
+
+        if existing.content_hash is not None and new_hash == existing.content_hash:
+            updated = db.touch_document_stat(
+                existing.id,
+                mtime=disk_file.mtime,
+                file_size=disk_file.file_size,
+                content_hash=new_hash,
+            )
+            if updated is not None:
+                touched.append(updated)
+        else:
+            updated = db.mark_document_modified(
+                existing.id,
+                mtime=disk_file.mtime,
+                file_size=disk_file.file_size,
+                content_hash=new_hash,
+                index_status="pending",
+                skip_reason=None,
+            )
+            if updated is not None:
+                modified.append(updated)
+
+    truly_deleted = [
+        doc for doc in diff.candidates_deleted if doc.id not in matched_deleted_ids
+    ]
+    if truly_deleted:
+        db.delete_documents([doc.id for doc in truly_deleted])
+
+    synced_at = datetime.now(UTC).isoformat()
+    for folder in diff.scanned_folders:
+        db.update_folder_last_synced(folder.id, synced_at=synced_at)
+
+    total_duration_ms = diff.duration_ms + (time.perf_counter() - start) * 1000.0
+    return SyncReport(
+        scanned_folders=diff.scanned_folders,
+        missing_folders=diff.missing_folders,
+        added=tuple(added),
+        modified=tuple(modified),
+        touched=tuple(touched),
+        renamed=tuple(renamed),
+        deleted=tuple(truly_deleted),
+        skipped=tuple(skipped),
+        unchanged_count=len(diff.unchanged),
+        duration_ms=total_duration_ms,
+    )
+
+
+def sync_folders(
+    db: Database,
+    *,
+    lock_path: Path,
+    max_file_size_mb: int = 50,
+    folder_id: int | None = None,
+    lock_timeout: float = 0.0,
+    mtime_tolerance: float = 1e-6,
+) -> SyncReport:
+    """Acquire the sync lock, compute diff, and apply incremental updates to SQLite."""
+    with acquire_sync_lock(lock_path, timeout=lock_timeout):
+        diff = compute_sync_diff(db, folder_id=folder_id, mtime_tolerance=mtime_tolerance)
+        return apply_sync_diff(db, diff, max_file_size_mb=max_file_size_mb)
 
 
 def scan_folder_pdfs(folder: WatchedFolder) -> list[DiskFile]:

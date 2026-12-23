@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 import time
@@ -9,10 +10,13 @@ import pytest
 
 from findpaper.db import Database, FolderNotFoundError
 from findpaper.sync import (
+    SKIP_REASON_FILE_TOO_LARGE,
     SyncLockError,
     acquire_sync_lock,
+    compute_file_hash,
     compute_sync_diff,
     scan_folder_pdfs,
+    sync_folders,
 )
 
 
@@ -244,3 +248,182 @@ def test_compute_sync_diff_200_files_fast(tmp_path: Path) -> None:
 
     assert len(diff.candidates_added) == 200
     assert diff.duration_ms >= 0.0
+
+
+def test_compute_file_hash_matches_sha256_across_chunks(tmp_path: Path) -> None:
+    payload = b"FindPaper-PDF-chunk-" * 20
+    pdf = _write_pdf(tmp_path / "hash_test.pdf", payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    assert compute_file_hash(pdf, chunk_size=16) == expected
+
+
+def test_sync_folders_adds_new_files_and_skips_oversized(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    small_pdf = _write_pdf(root / "small.pdf", b"%PDF-1.4\nsmall\n")
+    big_pdf = _write_pdf(root / "big.pdf", b"x" * (1024 * 1024 + 10))
+    lock_path = tmp_path / "sync.lock"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        folder = db.add_folder(root).folder
+        report = sync_folders(db, lock_path=lock_path, max_file_size_mb=1)
+
+        assert [d.file_path for d in report.added] == [small_pdf]
+        assert report.added[0].index_status == "pending"
+        assert report.added[0].content_hash == compute_file_hash(small_pdf)
+        assert [d.file_path for d in report.skipped] == [big_pdf]
+        assert report.skipped[0].index_status == "skipped"
+        assert report.skipped[0].skip_reason == SKIP_REASON_FILE_TOO_LARGE
+        assert report.skipped[0].content_hash is None
+        assert [d.id for d in report.pending_documents] == [report.added[0].id]
+
+        refreshed = db.get_folder_by_id(folder.id)
+        assert refreshed is not None
+        assert refreshed.last_synced_at is not None
+
+
+def test_sync_folders_detects_rename_and_move_preserving_metadata(tmp_path: Path) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    old_pdf = _write_pdf(dir_a / "old_name.pdf", b"%PDF-1.4\nunique-paper-content\n")
+    lock_path = tmp_path / "sync.lock"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(dir_a)
+        folder_b = db.add_folder(dir_b).folder
+        first_report = sync_folders(db, lock_path=lock_path)
+        doc_id = first_report.added[0].id
+
+        with db._conn:
+            db._conn.execute(
+                """
+                UPDATE documents
+                SET title = ?, authors = ?, llm_summary = ?,
+                    index_status = 'indexed', enrichment_status = 'done'
+                WHERE id = ?
+                """,
+                ("Attention Is All You Need", "Vaswani et al.", "Transformer summary", doc_id),
+            )
+
+        new_pdf = dir_b / "moved_name.pdf"
+        old_pdf.rename(new_pdf)
+
+        second_report = sync_folders(db, lock_path=lock_path)
+        assert second_report.added == ()
+        assert second_report.deleted == ()
+        assert len(second_report.renamed) == 1
+
+        relocated = second_report.renamed[0]
+        assert relocated.id == doc_id
+        assert relocated.folder_id == folder_b.id
+        assert relocated.file_path == new_pdf
+        assert relocated.file_name == "moved_name.pdf"
+        assert relocated.title == "Attention Is All You Need"
+        assert relocated.authors == "Vaswani et al."
+        assert relocated.llm_summary == "Transformer summary"
+        assert relocated.index_status == "indexed"
+        assert relocated.enrichment_status == "done"
+
+
+def test_sync_folders_modified_same_hash_vs_changed_hash_and_oversized(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    pdf = _write_pdf(root / "paper.pdf", b"%PDF-1.4\nversion-1\n")
+    lock_path = tmp_path / "sync.lock"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(root)
+        first = sync_folders(db, lock_path=lock_path, max_file_size_mb=1)
+        doc_id = first.added[0].id
+
+        with db._conn:
+            db._conn.execute(
+                "UPDATE documents SET index_status = 'indexed', enrichment_status = 'done' "
+                "WHERE id = ?",
+                (doc_id,),
+            )
+
+        # 1) Touch mtime only (same content) -> touched, preserves indexed/done
+        stat = pdf.stat()
+        os.utime(pdf, (stat.st_atime, stat.st_mtime + 10.0))
+        touch_report = sync_folders(db, lock_path=lock_path, max_file_size_mb=1)
+        assert len(touch_report.touched) == 1
+        assert touch_report.modified == ()
+        assert touch_report.touched[0].index_status == "indexed"
+        assert touch_report.touched[0].enrichment_status == "done"
+
+        # 2) Change content -> modified, resets to pending
+        pdf.write_bytes(b"%PDF-1.4\nversion-2-updated\n")
+        os.utime(pdf, (stat.st_atime, stat.st_mtime + 20.0))
+        mod_report = sync_folders(db, lock_path=lock_path, max_file_size_mb=1)
+        assert len(mod_report.modified) == 1
+        assert mod_report.modified[0].index_status == "pending"
+        assert mod_report.modified[0].enrichment_status == "pending"
+        assert mod_report.modified[0].content_hash == compute_file_hash(pdf)
+
+        # 3) Change content to exceed max_file_size_mb -> skipped
+        pdf.write_bytes(b"y" * (1024 * 1024 + 10))
+        os.utime(pdf, (stat.st_atime, stat.st_mtime + 30.0))
+        skip_report = sync_folders(db, lock_path=lock_path, max_file_size_mb=1)
+        assert len(skip_report.skipped) == 1
+        assert skip_report.skipped[0].index_status == "skipped"
+        assert skip_report.skipped[0].skip_reason == SKIP_REASON_FILE_TOO_LARGE
+
+
+def test_sync_folders_deletes_removed_files_and_preserves_missing_folders(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    pdf_a = _write_pdf(dir_a / "a.pdf", b"%PDF-1.4\na\n")
+    pdf_b = _write_pdf(dir_b / "b.pdf", b"%PDF-1.4\nb\n")
+    lock_path = tmp_path / "sync.lock"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(dir_a)
+        folder_b = db.add_folder(dir_b).folder
+        sync_folders(db, lock_path=lock_path)
+        prev_b_synced = db.get_folder_by_id(folder_b.id)
+        assert prev_b_synced is not None
+
+        pdf_a.unlink()
+        pdf_b.unlink()
+        dir_b.rmdir()
+
+        report = sync_folders(db, lock_path=lock_path)
+        assert [d.file_path for d in report.deleted] == [pdf_a]
+        assert [f.id for f in report.missing_folders] == [folder_b.id]
+        assert db.get_document_by_path(pdf_a) is None
+        assert db.get_document_by_path(pdf_b) is not None
+
+        after_b = db.get_folder_by_id(folder_b.id)
+        assert after_b is not None
+        assert after_b.last_synced_at == prev_b_synced.last_synced_at
+
+
+def test_sync_folders_respects_lock_and_is_idempotent(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    _write_pdf(root / "paper.pdf", b"%PDF-1.4\nstable\n")
+    lock_path = tmp_path / "sync.lock"
+
+    with Database(tmp_path / "findpaper.db") as db:
+        db.add_folder(root)
+
+        with (
+            acquire_sync_lock(lock_path),
+            pytest.raises(SyncLockError),
+        ):
+            sync_folders(db, lock_path=lock_path, lock_timeout=0.0)
+
+        first = sync_folders(db, lock_path=lock_path)
+        assert len(first.added) == 1
+
+        second = sync_folders(db, lock_path=lock_path)
+        assert second.added == ()
+        assert second.modified == ()
+        assert second.touched == ()
+        assert second.renamed == ()
+        assert second.deleted == ()
+        assert second.skipped == ()
+        assert second.unchanged_count == 1
