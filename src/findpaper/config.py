@@ -80,6 +80,10 @@ class SearchConfig(BaseModel):
 
     score_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     rerank_top_k: int = Field(default=30, ge=1)
+    embedding_model: str = "intfloat/multilingual-e5-small"
+    reranker_model: str = "jinaai/jina-reranker-v2-base-multilingual"
+    rrf_k: int = Field(default=60, ge=1)
+    retrieval_top_k: int = Field(default=50, ge=1)
 
 
 class LLMConfig(BaseModel):

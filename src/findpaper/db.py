@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +21,17 @@ SectionType = Literal[
     "fallback_head",
     "fallback_tail",
 ]
+
+INDEXABLE_SECTION_TYPES: tuple[SectionType, ...] = (
+    "title_meta",
+    "abstract",
+    "conclusion",
+    "llm_enrichment",
+    "fallback_head",
+    "fallback_tail",
+)
+
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 class FolderError(Exception):
@@ -116,6 +129,49 @@ class DocumentSectionRecord:
     content: str
     char_count: int
     updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class NameMatch:
+    document: DocumentRecord
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class BM25SectionHit:
+    document_id: int
+    section_id: int
+    section_type: str
+    score: float
+
+
+def _fold_text(text: str) -> str:
+    """Lowercase and strip Vietnamese/Unicode diacritics for fuzzy name matching."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d")
+
+
+def _normalize_name_for_match(text: str) -> str:
+    """Fold diacritics and collapse separators (_, -) into single spaces."""
+    folded = _fold_text(text)
+    return re.sub(r"[_\-\s]+", " ", folded).strip()
+
+
+def build_fts5_query(raw_query: str) -> str:
+    """Escape a user query into a safe SQLite FTS5 MATCH expression."""
+    tokens = _FTS_TOKEN_RE.findall(unicodedata.normalize("NFC", raw_query))
+    if not tokens:
+        return ""
+    seen: set[str] = set()
+    escaped: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        escaped.append(f'"{tok}"')
+    return " OR ".join(escaped)
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,8 +355,47 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_document_sections_doc_id
                     ON document_sections(document_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS document_sections_fts USING fts5(
+                    content,
+                    content='document_sections',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_document_sections_ai
+                AFTER INSERT ON document_sections BEGIN
+                    INSERT INTO document_sections_fts(rowid, content)
+                    VALUES (new.id, new.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_document_sections_ad
+                AFTER DELETE ON document_sections BEGIN
+                    INSERT INTO document_sections_fts(document_sections_fts, rowid, content)
+                    VALUES ('delete', old.id, old.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_document_sections_au
+                AFTER UPDATE ON document_sections BEGIN
+                    INSERT INTO document_sections_fts(document_sections_fts, rowid, content)
+                    VALUES ('delete', old.id, old.content);
+                    INSERT INTO document_sections_fts(rowid, content)
+                    VALUES (new.id, new.content);
+                END;
                 """
             )
+            sections_cnt = int(
+                self._conn.execute("SELECT COUNT(*) FROM document_sections").fetchone()[0]
+            )
+            fts_docsize_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM document_sections_fts_docsize"
+                ).fetchone()[0]
+            )
+            if sections_cnt > 0 and fts_docsize_cnt == 0:
+                self._conn.execute(
+                    "INSERT INTO document_sections_fts(document_sections_fts) VALUES('rebuild')"
+                )
 
     def list_folders(self) -> list[WatchedFolder]:
         rows = self._conn.execute(
@@ -722,3 +817,221 @@ class Database:
                 "UPDATE watched_folders SET last_synced_at = ? WHERE id = ?",
                 (ts, folder_id),
             )
+
+    def rebuild_fts_index(self) -> None:
+        """Rebuild the FTS5 index from the document_sections content table."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO document_sections_fts(document_sections_fts) VALUES('rebuild')"
+            )
+
+    def search_documents_by_name(
+        self,
+        query: str,
+        *,
+        folder_id: int | None = None,
+        limit: int = 20,
+    ) -> list[NameMatch]:
+        """Match indexed documents by file_name/stem or title (accent-insensitive)."""
+        folded_query = _normalize_name_for_match(query)
+        if not folded_query or limit <= 0:
+            return []
+        query_tokens = [tok.lower() for tok in _FTS_TOKEN_RE.findall(folded_query)]
+        if not query_tokens:
+            return []
+
+        if folder_id is None:
+            rows = self._conn.execute(
+                "SELECT * FROM documents WHERE index_status = 'indexed'"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM documents WHERE index_status = 'indexed' AND folder_id = ?",
+                (folder_id,),
+            ).fetchall()
+
+        matches: list[NameMatch] = []
+        for row in rows:
+            doc = _row_to_document_record(row)
+            candidates = [
+                _normalize_name_for_match(doc.file_name),
+                _normalize_name_for_match(doc.file_path.stem),
+            ]
+            if doc.title:
+                candidates.append(_normalize_name_for_match(doc.title))
+
+            best_score = 0.0
+            for cand in candidates:
+                if not cand:
+                    continue
+                if cand == folded_query:
+                    best_score = max(best_score, 1.0)
+                elif cand.startswith(folded_query):
+                    best_score = max(best_score, 0.95)
+                elif folded_query in cand:
+                    best_score = max(best_score, 0.85)
+                else:
+                    cand_tokens = set(_FTS_TOKEN_RE.findall(cand))
+                    if all(
+                        any(tok in ct for ct in cand_tokens) or tok in cand
+                        for tok in query_tokens
+                    ):
+                        best_score = max(best_score, 0.75)
+
+            if best_score > 0.0:
+                matches.append(NameMatch(document=doc, score=best_score))
+
+        matches.sort(key=lambda m: (-m.score, m.document.file_name.lower()))
+        return matches[:limit]
+
+    def search_sections_bm25(
+        self,
+        query: str,
+        *,
+        folder_id: int | None = None,
+        limit: int = 50,
+        include_middle: bool = False,
+    ) -> list[BM25SectionHit]:
+        """Run BM25 search over indexed document sections using SQLite FTS5."""
+        fts_query = build_fts5_query(query)
+        if not fts_query or limit <= 0:
+            return []
+
+        conditions = ["d.index_status = 'indexed'", "document_sections_fts MATCH ?"]
+        params: list[object] = [fts_query]
+
+        if folder_id is not None:
+            conditions.append("d.folder_id = ?")
+            params.append(folder_id)
+
+        if not include_middle:
+            placeholders = ",".join("?" for _ in INDEXABLE_SECTION_TYPES)
+            conditions.append(f"ds.section_type IN ({placeholders})")
+            params.extend(INDEXABLE_SECTION_TYPES)
+
+        params.append(limit)
+        where_sql = " AND ".join(conditions)
+        sql = f"""
+            SELECT
+                ds.document_id,
+                ds.id AS section_id,
+                ds.section_type,
+                bm25(document_sections_fts) AS raw_bm25
+            FROM document_sections_fts
+            JOIN document_sections ds ON ds.id = document_sections_fts.rowid
+            JOIN documents d ON d.id = ds.document_id
+            WHERE {where_sql}
+            ORDER BY raw_bm25 ASC
+            LIMIT ?
+        """
+        rows = self._conn.execute(sql, params).fetchall()
+        return [
+            BM25SectionHit(
+                document_id=int(row["document_id"]),
+                section_id=int(row["section_id"]),
+                section_type=str(row["section_type"]),
+                score=-float(row["raw_bm25"]),
+            )
+            for row in rows
+        ]
+
+    def list_indexable_sections(
+        self,
+        doc_ids: Sequence[int] | None = None,
+    ) -> list[DocumentSectionRecord]:
+        """Return indexable sections for indexed documents (optionally filtered by doc_ids)."""
+        type_placeholders = ",".join("?" for _ in INDEXABLE_SECTION_TYPES)
+        conditions = [
+            "d.index_status = 'indexed'",
+            f"ds.section_type IN ({type_placeholders})",
+        ]
+        params: list[object] = [*INDEXABLE_SECTION_TYPES]
+
+        if doc_ids is not None:
+            if not doc_ids:
+                return []
+            doc_placeholders = ",".join("?" for _ in doc_ids)
+            conditions.append(f"ds.document_id IN ({doc_placeholders})")
+            params.extend(doc_ids)
+
+        where_sql = " AND ".join(conditions)
+        rows = self._conn.execute(
+            f"""
+            SELECT ds.*
+            FROM document_sections ds
+            JOIN documents d ON d.id = ds.document_id
+            WHERE {where_sql}
+            ORDER BY ds.id ASC
+            """,
+            params,
+        ).fetchall()
+        return [_row_to_document_section(row) for row in rows]
+
+    def list_section_ids_by_documents(self, doc_ids: Sequence[int]) -> list[int]:
+        """Return all section IDs belonging to the given document IDs."""
+        if not doc_ids:
+            return []
+        placeholders = ",".join("?" for _ in doc_ids)
+        rows = self._conn.execute(
+            f"SELECT id FROM document_sections WHERE document_id IN ({placeholders}) ORDER BY id",
+            list(doc_ids),
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+    def list_section_ids_by_folder(self, folder_id: int) -> list[int]:
+        """Return all section IDs belonging to documents in the given watched folder."""
+        rows = self._conn.execute(
+            """
+            SELECT ds.id
+            FROM document_sections ds
+            JOIN documents d ON d.id = ds.document_id
+            WHERE d.folder_id = ?
+            ORDER BY ds.id ASC
+            """,
+            (folder_id,),
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+    def get_documents_by_ids(self, doc_ids: Sequence[int]) -> dict[int, DocumentRecord]:
+        """Fetch multiple documents keyed by ID."""
+        if not doc_ids:
+            return {}
+        placeholders = ",".join("?" for _ in doc_ids)
+        rows = self._conn.execute(
+            f"SELECT * FROM documents WHERE id IN ({placeholders})",
+            list(doc_ids),
+        ).fetchall()
+        return {int(row["id"]): _row_to_document_record(row) for row in rows}
+
+    def get_sections_by_document_ids(
+        self,
+        doc_ids: Sequence[int],
+    ) -> dict[int, list[DocumentSectionRecord]]:
+        """Fetch sections grouped by document_id for the given document IDs."""
+        if not doc_ids:
+            return {}
+        placeholders = ",".join("?" for _ in doc_ids)
+        rows = self._conn.execute(
+            f"SELECT * FROM document_sections WHERE document_id IN ({placeholders}) "
+            "ORDER BY id ASC",
+            list(doc_ids),
+        ).fetchall()
+        grouped: dict[int, list[DocumentSectionRecord]] = {}
+        for row in rows:
+            rec = _row_to_document_section(row)
+            grouped.setdefault(rec.document_id, []).append(rec)
+        return grouped
+
+    def get_sections_by_ids(
+        self,
+        section_ids: Sequence[int],
+    ) -> dict[int, DocumentSectionRecord]:
+        """Fetch multiple sections keyed by section ID."""
+        if not section_ids:
+            return {}
+        placeholders = ",".join("?" for _ in section_ids)
+        rows = self._conn.execute(
+            f"SELECT * FROM document_sections WHERE id IN ({placeholders})",
+            list(section_ids),
+        ).fetchall()
+        return {int(row["id"]): _row_to_document_section(row) for row in rows}

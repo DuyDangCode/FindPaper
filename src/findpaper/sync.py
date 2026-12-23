@@ -17,6 +17,8 @@ from typing import Literal
 
 from findpaper.db import Database, DocumentRecord, FolderNotFoundError, WatchedFolder
 from findpaper.extractor import extract_pending_document
+from findpaper.models import DEFAULT_EMBEDDING_DIM, EmbeddingModel
+from findpaper.vector_store import FaissVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +116,13 @@ class ExtractionSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class IndexingSummary:
+    added_vectors: int = 0
+    removed_vectors: int = 0
+    total_vectors: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class SyncReport:
     scanned_folders: tuple[WatchedFolder, ...]
     missing_folders: tuple[WatchedFolder, ...]
@@ -127,6 +136,7 @@ class SyncReport:
     duration_ms: float
     read_errors: tuple[tuple[Path, str], ...] = ()
     extraction: ExtractionSummary | None = None
+    indexing: IndexingSummary | None = None
 
     @property
     def pending_documents(self) -> tuple[DocumentRecord, ...]:
@@ -345,6 +355,41 @@ def extract_pending_documents(
     )
 
 
+def index_vectors_for_db(
+    db: Database,
+    *,
+    faiss_path: Path,
+    embedder_factory: Callable[[], EmbeddingModel],
+    dim: int = DEFAULT_EMBEDDING_DIM,
+) -> IndexingSummary:
+    """Reconcile FAISS index with SQLite, loading the embedder only when vectors are missing."""
+    store = FaissVectorStore.load_or_create(faiss_path, dim=dim)
+    db_sections = db.list_indexable_sections()
+    db_ids = {sec.id for sec in db_sections}
+    store_ids = store.existing_ids()
+
+    stale_ids = store_ids - db_ids
+    missing_sections = [sec for sec in db_sections if sec.id not in store_ids]
+
+    removed_count = store.remove_ids(list(stale_ids)) if stale_ids else 0
+    added_count = 0
+
+    if missing_sections:
+        embedder = embedder_factory()
+        embeddings = embedder.encode_passages([sec.content for sec in missing_sections])
+        added_count = store.upsert_sections([sec.id for sec in missing_sections], embeddings)
+
+    changed = added_count > 0 or removed_count > 0
+    if changed or (not faiss_path.exists() and store.ntotal > 0):
+        store.save()
+
+    return IndexingSummary(
+        added_vectors=added_count,
+        removed_vectors=removed_count,
+        total_vectors=store.ntotal,
+    )
+
+
 def sync_folders(
     db: Database,
     *,
@@ -355,22 +400,40 @@ def sync_folders(
     mtime_tolerance: float = 1e-6,
     extract: bool = False,
     max_pages: int = 30,
+    index_vectors: bool = False,
+    faiss_path: Path | None = None,
+    embedder_factory: Callable[[], EmbeddingModel] | None = None,
 ) -> SyncReport:
     """Acquire the sync lock, compute diff, and apply incremental updates to SQLite."""
     with acquire_sync_lock(lock_path, timeout=lock_timeout):
         diff = compute_sync_diff(db, folder_id=folder_id, mtime_tolerance=mtime_tolerance)
         report = apply_sync_diff(db, diff, max_file_size_mb=max_file_size_mb)
-        if not extract:
+        extraction: ExtractionSummary | None = None
+        indexing: IndexingSummary | None = None
+        extra_ms = 0.0
+
+        if extract:
+            extract_start = time.perf_counter()
+            extraction = extract_pending_documents(
+                db,
+                max_pages=max_pages,
+                max_file_size_mb=max_file_size_mb,
+                folder_id=folder_id,
+            )
+            extra_ms += (time.perf_counter() - extract_start) * 1000.0
+
+        if index_vectors and faiss_path is not None and embedder_factory is not None:
+            index_start = time.perf_counter()
+            indexing = index_vectors_for_db(
+                db,
+                faiss_path=faiss_path,
+                embedder_factory=embedder_factory,
+            )
+            extra_ms += (time.perf_counter() - index_start) * 1000.0
+
+        if extraction is None and indexing is None:
             return report
 
-        extract_start = time.perf_counter()
-        extraction = extract_pending_documents(
-            db,
-            max_pages=max_pages,
-            max_file_size_mb=max_file_size_mb,
-            folder_id=folder_id,
-        )
-        extract_ms = (time.perf_counter() - extract_start) * 1000.0
         return SyncReport(
             scanned_folders=report.scanned_folders,
             missing_folders=report.missing_folders,
@@ -381,9 +444,10 @@ def sync_folders(
             deleted=report.deleted,
             skipped=report.skipped,
             unchanged_count=report.unchanged_count,
-            duration_ms=report.duration_ms + extract_ms,
+            duration_ms=report.duration_ms + extra_ms,
             read_errors=report.read_errors,
             extraction=extraction,
+            indexing=indexing,
         )
 
 

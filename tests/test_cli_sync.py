@@ -51,7 +51,7 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
 
     assert runner.invoke(app, ["add", str(papers)]).exit_code == 0
 
-    first = runner.invoke(app, ["sync"])
+    first = runner.invoke(app, ["sync", "--no-index"])
     assert first.exit_code == 0
     assert "Kết quả đồng bộ FindPaper" in first.stdout
     assert "Đã trích xuất" in first.stdout
@@ -61,7 +61,7 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
     assert "Indexed: 2" in status_res.stdout
     assert "Chưa sync" not in status_res.stdout
 
-    second = runner.invoke(app, ["sync"])
+    second = runner.invoke(app, ["sync", "--no-index"])
     assert second.exit_code == 0
     assert "Không đổi" in second.stdout
 
@@ -77,7 +77,7 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
         "Paper C Title\nAbstract: Third paper with enough meaningful text for extraction.",
     )
 
-    third = runner.invoke(app, ["sync"])
+    third = runner.invoke(app, ["sync", "--no-index"])
     assert third.exit_code == 0
 
     status_third = runner.invoke(app, ["status"])
@@ -86,7 +86,7 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
 
     # Delete p3
     p3.unlink()
-    fourth = runner.invoke(app, ["sync"])
+    fourth = runner.invoke(app, ["sync", "--no-index"])
     assert fourth.exit_code == 0
     assert "Đã xóa" in fourth.stdout
 
