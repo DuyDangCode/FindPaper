@@ -100,19 +100,19 @@ def test_cli_sync_index_search_status_and_remove(
 
     sync_res = runner.invoke(app, ["sync"])
     assert sync_res.exit_code == 0
-    assert "Vector FAISS" in sync_res.stdout
+    assert "FAISS Vectors" in sync_res.stdout
     assert AppPaths.from_env().faiss_path.exists()
 
     status_res = runner.invoke(app, ["status"])
     assert status_res.exit_code == 0
     assert "Vector index" in status_res.stdout
-    assert "chưa tạo" not in status_res.stdout
+    assert "not created" not in status_res.stdout
 
     # Search shows both Group 1 (name match) and Group 2 (semantic match)
     search_res = runner.invoke(app, ["search", "neural"])
     assert search_res.exit_code == 0
-    assert "Khớp tên file / tiêu đề" in search_res.stdout
-    assert "Tìm kiếm ngữ nghĩa" in search_res.stdout
+    assert "Filename / Title Matches" in search_res.stdout
+    assert "Semantic Matches" in search_res.stdout
     assert "0.88" in search_res.stdout
 
     # Filter by folder 2 excludes papers1
@@ -192,11 +192,11 @@ def test_cli_search_empty_db_and_invalid_folder(
 
     empty_res = runner.invoke(app, ["search", "anything"])
     assert empty_res.exit_code == 0
-    assert "Chỉ mục chưa có tài liệu" in empty_res.stdout
+    assert "Index has no documents yet" in empty_res.stdout
 
     bad_folder = runner.invoke(app, ["search", "anything", "--folder", "999"])
     assert bad_folder.exit_code == 1
-    assert "Không tìm thấy thư mục" in bad_folder.output
+    assert "Folder not found" in bad_folder.output
 
 
 def test_cli_search_model_load_error(

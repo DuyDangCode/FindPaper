@@ -5,9 +5,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-from textual.widgets import Input, ListView, Static
+from textual.containers import VerticalScroll
+from textual.widgets import Input, ListView, Select, Static
 
-from findpaper.config import AppConfig, AppPaths, SearchConfig
+from findpaper.config import AppConfig, AppPaths, SearchConfig, load_config
 from findpaper.db import Database, DocumentSectionInput
 from findpaper.opener import OpenPdfError
 from findpaper.tui import FindPaperApp, ResultItem
@@ -211,5 +212,119 @@ def test_tui_threshold_toggle_folder_cycle_and_opener_error(tmp_path: Path) -> N
             await pilot.press("f")
             await pilot.pause(0.1)
             assert app.active_folder is not None
+
+    asyncio.run(_run())
+
+
+def test_tui_settings_modal_saves_and_updates_config(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#results-list", ListView).focus()
+            await pilot.press("s")
+            await pilot.pause(0.1)
+
+            screen = app.screen
+            screen.query_one("#ui-language", Select).value = "vi"
+            screen.query_one("#search-threshold", Input).value = "0.62"
+            screen.query_one("#indexing-max-pages", Input).value = "45"
+            await pilot.click("#btn-save")
+            await pilot.pause(0.1)
+
+            assert app.config.ui.language == "vi"
+            assert app.config.search.score_threshold == 0.62
+            assert app.config.indexing.max_pages == 45
+            reloaded = load_config(cfg.paths.config_path)
+            assert reloaded.ui.language == "vi"
+            assert reloaded.search.score_threshold == 0.62
+            assert reloaded.indexing.max_pages == 45
+
+    asyncio.run(_run())
+
+
+def test_tui_vim_navigation_pane_switch_and_preview_scroll(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    long_abstract = "\n".join(f"Line {i}: Transformer attention details." for i in range(60))
+    with Database(cfg.paths.db_path) as db:
+        first_doc = db.list_documents()[0]
+        db.save_extraction_result(
+            first_doc.id,
+            total_pages=10,
+            title=first_doc.title,
+            authors=first_doc.authors,
+            year=first_doc.year,
+            abstract=long_abstract,
+            conclusion="End of paper.",
+            sections=[DocumentSectionInput("abstract", long_abstract)],
+        )
+
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.pause()
+
+            # Typing j/k in search input still works normally
+            search_input = app.query_one("#search-input", Input)
+            await pilot.press("j", "k")
+            await pilot.pause()
+            assert search_input.value == "jk"
+
+            # Clear input and move to results list
+            search_input.value = ""
+            await pilot.pause()
+            list_view = app.query_one("#results-list", ListView)
+            right_pane = app.query_one("#right-pane", VerticalScroll)
+            list_view.focus()
+            await pilot.pause()
+
+            assert list_view.index == 0
+            await pilot.press("j")
+            await pilot.pause()
+            assert list_view.index == 1
+            await pilot.press("k")
+            await pilot.pause()
+            assert list_view.index == 0
+
+            # Switch to right pane with 'l', scroll with 'j'/'k'/'g'
+            await pilot.press("l")
+            await pilot.pause()
+            assert right_pane.has_focus
+
+            await pilot.press("j", "j", "j")
+            await pilot.pause()
+            assert right_pane.scroll_y > 0
+
+            await pilot.press("g")
+            await pilot.pause()
+            assert right_pane.scroll_y == 0
+
+            # Switch back to left pane with 'h', then toggle with ctrl+j/ctrl+k
+            await pilot.press("h")
+            await pilot.pause()
+            assert list_view.has_focus
+
+            await pilot.press("ctrl+j")
+            await pilot.pause()
+            assert right_pane.has_focus
+
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert list_view.has_focus
 
     asyncio.run(_run())

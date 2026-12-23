@@ -22,7 +22,7 @@ def test_cli_enrich_exits_when_llm_disabled(
 
     result = runner.invoke(app, ["enrich"])
     assert result.exit_code == 1
-    assert "LLM chưa được bật" in result.output
+    assert "LLM is not enabled" in result.output
 
 
 def test_cli_enrich_runs_when_enabled(
@@ -53,5 +53,5 @@ def test_cli_enrich_runs_when_enabled(
 
     result = runner.invoke(app, ["enrich", "--limit", "2"])
     assert result.exit_code == 0
-    assert "Đã làm giàu" in result.output
-    assert "Vector FAISS mới" in result.output
+    assert "Enriched" in result.output
+    assert "New FAISS vectors" in result.output

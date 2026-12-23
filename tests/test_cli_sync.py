@@ -33,7 +33,7 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 def test_cli_sync_no_folders(isolated_env: Path) -> None:
     res = runner.invoke(app, ["sync"])
     assert res.exit_code == 0
-    assert "Chưa có thư mục nào được đăng ký" in res.stdout
+    assert "No folders registered yet" in res.stdout
     assert "findpaper add" in res.stdout
 
 
@@ -53,17 +53,17 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
 
     first = runner.invoke(app, ["sync", "--no-index"])
     assert first.exit_code == 0
-    assert "Kết quả đồng bộ FindPaper" in first.stdout
-    assert "Đã trích xuất" in first.stdout
+    assert "FindPaper Sync Summary" in first.stdout
+    assert "Extracted" in first.stdout
 
     status_res = runner.invoke(app, ["status"])
     assert status_res.exit_code == 0
     assert "Indexed: 2" in status_res.stdout
-    assert "Chưa sync" not in status_res.stdout
+    assert "Never synced" not in status_res.stdout
 
     second = runner.invoke(app, ["sync", "--no-index"])
     assert second.exit_code == 0
-    assert "Không đổi" in second.stdout
+    assert "Unchanged" in second.stdout
 
     # Rename p1, modify p2, add p3
     p1_renamed = papers / "a_renamed.pdf"
@@ -88,7 +88,7 @@ def test_cli_sync_full_lifecycle(isolated_env: Path) -> None:
     p3.unlink()
     fourth = runner.invoke(app, ["sync", "--no-index"])
     assert fourth.exit_code == 0
-    assert "Đã xóa" in fourth.stdout
+    assert "Deleted" in fourth.stdout
 
 
 def test_cli_sync_no_extract_leaves_documents_pending(isolated_env: Path) -> None:
@@ -103,7 +103,7 @@ def test_cli_sync_no_extract_leaves_documents_pending(isolated_env: Path) -> Non
 
     res = runner.invoke(app, ["sync", "--no-extract"])
     assert res.exit_code == 0
-    assert "1 tài liệu ở trạng thái pending" in res.stdout
+    assert "1 documents are pending" in res.stdout
 
     status_res = runner.invoke(app, ["status"])
     assert status_res.exit_code == 0
@@ -128,15 +128,15 @@ def test_cli_sync_specific_folder_by_id_and_path(isolated_env: Path) -> None:
 
     res_id = runner.invoke(app, ["sync", "--folder", "1", "--no-extract"])
     assert res_id.exit_code == 0
-    assert "1 tài liệu ở trạng thái pending" in res_id.stdout
+    assert "1 documents are pending" in res_id.stdout
 
     res_path = runner.invoke(app, ["sync", "--folder", str(d2), "--no-extract"])
     assert res_path.exit_code == 0
-    assert "1 tài liệu ở trạng thái pending" in res_path.stdout
+    assert "1 documents are pending" in res_path.stdout
 
     res_missing = runner.invoke(app, ["sync", "--folder", "999"])
     assert res_missing.exit_code == 1
-    assert "Không tìm thấy thư mục" in res_missing.output
+    assert "Folder not found" in res_missing.output
 
 
 def test_cli_sync_skips_oversized_file(isolated_env: Path) -> None:
@@ -152,7 +152,7 @@ def test_cli_sync_skips_oversized_file(isolated_env: Path) -> None:
 
     res = runner.invoke(app, ["sync"])
     assert res.exit_code == 0
-    assert "Bỏ qua" in res.stdout
+    assert "Skipped" in res.stdout
 
     status_res = runner.invoke(app, ["status"])
     assert status_res.exit_code == 0
@@ -167,7 +167,7 @@ def test_cli_sync_warns_missing_folder(isolated_env: Path) -> None:
 
     res = runner.invoke(app, ["sync"])
     assert res.exit_code == 0
-    assert "không tồn tại trên đĩa" in res.output
+    assert "missing on disk" in res.output
 
 
 def test_cli_sync_fails_when_locked(isolated_env: Path) -> None:

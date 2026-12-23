@@ -208,7 +208,7 @@ def test_vietnamese_bm25_and_accent_insensitive_name_search(tmp_path: Path) -> N
         hits = db.search_sections_bm25("truy xuất thông tin")
         assert len(hits) == 1
 
-        # Accent-insensitive name/title match including đ -> d
+        # Accent-insensitive name/title match including Vietnamese d-stroke folding
         name_hits = db.search_documents_by_name("da ngon ngu")
         assert len(name_hits) == 1
         assert name_hits[0].document.file_name == "tim_kiem_ngu_nghia.pdf"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tomllib
 from contextlib import suppress
@@ -10,6 +11,16 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 APP_NAME = "findpaper"
+
+SUGGESTED_LLM_MODELS: dict[str, tuple[str, ...]] = {
+    "gemini": ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"),
+    "openrouter": (
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemma-3-27b-it:free",
+        "qwen/qwen3-32b:free",
+    ),
+    "ollama": ("qwen2.5:7b", "llama3.2:latest", "gemma3:4b"),
+}
 
 
 class ConfigError(Exception):
@@ -67,6 +78,12 @@ class AppPaths:
         data_dir = _resolve_xdg_dir("XDG_DATA_HOME", home / ".local" / "share") / APP_NAME
         cache_dir = _resolve_xdg_dir("XDG_CACHE_HOME", home / ".cache") / APP_NAME
         return cls(config_dir=config_dir, data_dir=data_dir, cache_dir=cache_dir)
+
+
+class UIConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: Literal["en", "vi"] = "en"
 
 
 class IndexingConfig(BaseModel):
@@ -130,6 +147,7 @@ class LLMConfig(BaseModel):
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    ui: UIConfig = Field(default_factory=UIConfig)
     indexing: IndexingConfig = Field(default_factory=IndexingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -183,3 +201,114 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         return AppConfig.model_validate({**raw, "paths": paths})
     except ValidationError as exc:
         raise ConfigError(f"Cấu hình không hợp lệ trong {target_path}: {exc}") from exc
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def render_config_toml(config: AppConfig) -> str:
+    """Render AppConfig to TOML without writing runtime paths or API key values."""
+    sections = (
+        ("ui", config.ui.model_dump()),
+        ("indexing", config.indexing.model_dump()),
+        ("search", config.search.model_dump()),
+        ("llm", config.llm.model_dump()),
+    )
+    blocks: list[str] = []
+    for name, values in sections:
+        lines = [f"[{name}]"]
+        for key, val in values.items():
+            lines.append(f"{key} = {_toml_value(val)}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
+    """Validate and atomically persist AppConfig to config.toml."""
+    validated = AppConfig.model_validate(
+        {
+            "ui": config.ui.model_dump(),
+            "indexing": config.indexing.model_dump(),
+            "search": config.search.model_dump(),
+            "llm": config.llm.model_dump(),
+            "paths": config.paths,
+        }
+    )
+    target = config_path if config_path is not None else validated.paths.config_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    content = render_config_toml(validated)
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+_BOOL_TRUE = {"true", "1", "yes", "on"}
+_BOOL_FALSE = {"false", "0", "no", "off"}
+
+
+def update_config_field(config: AppConfig, dotted_key: str, raw_value: str) -> AppConfig:
+    """Return a validated copy of AppConfig with one dotted key updated."""
+    parts = dotted_key.strip().split(".")
+    if len(parts) != 2:
+        raise ConfigError(
+            f"Khóa cấu hình không hợp lệ: '{dotted_key}' (dùng dạng section.field, "
+            "VD: search.score_threshold)"
+        )
+    section, field = parts
+    section_map: dict[str, tuple[type[BaseModel], dict[str, object]]] = {
+        "ui": (UIConfig, config.ui.model_dump()),
+        "indexing": (IndexingConfig, config.indexing.model_dump()),
+        "search": (SearchConfig, config.search.model_dump()),
+        "llm": (LLMConfig, config.llm.model_dump()),
+    }
+    if section not in section_map:
+        raise ConfigError(
+            f"Mục cấu hình không hợp lệ: '{section}' (chỉ hỗ trợ ui, indexing, search, llm)"
+        )
+    model_cls, section_data = section_map[section]
+    if field not in model_cls.model_fields:
+        valid_fields = ", ".join(model_cls.model_fields.keys())
+        raise ConfigError(
+            f"Trường '{field}' không tồn tại trong [{section}] (hỗ trợ: {valid_fields})"
+        )
+
+    coerced: object = raw_value
+    current_val = section_data[field]
+    if isinstance(current_val, bool):
+        low = raw_value.strip().lower()
+        if low in _BOOL_TRUE:
+            coerced = True
+        elif low in _BOOL_FALSE:
+            coerced = False
+        else:
+            raise ConfigError(
+                f"Giá trị boolean không hợp lệ cho '{dotted_key}': '{raw_value}' "
+                "(dùng true/false)"
+            )
+
+    payload: dict[str, object] = {
+        "ui": config.ui.model_dump(),
+        "indexing": config.indexing.model_dump(),
+        "search": config.search.model_dump(),
+        "llm": config.llm.model_dump(),
+        "paths": config.paths,
+    }
+    updated_section = dict(section_data)
+    updated_section[field] = coerced
+    payload[section] = updated_section
+
+    try:
+        return AppConfig.model_validate(payload)
+    except ValidationError as exc:
+        raise ConfigError(f"Giá trị không hợp lệ cho '{dotted_key}': {exc}") from exc

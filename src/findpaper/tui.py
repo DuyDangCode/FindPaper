@@ -5,40 +5,75 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from pydantic import ValidationError
 from rich.markup import escape
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    Footer,
+    Header,
+    Input,
+    ListItem,
+    ListView,
+    Select,
+    Static,
+    Switch,
+)
 
-from findpaper.config import AppConfig
+from findpaper.config import (
+    SUGGESTED_LLM_MODELS,
+    AppConfig,
+    IndexingConfig,
+    LLMConfig,
+    SearchConfig,
+    UIConfig,
+    save_config,
+)
 from findpaper.db import Database, DocumentRecord, WatchedFolder
 from findpaper.enricher import enrich_pending_documents
+from findpaper.i18n import tr
 from findpaper.models import EmbeddingModel, ModelLoadError, ModelManager, RerankerModel
 from findpaper.opener import OpenPdfError, open_pdf
 from findpaper.search import HybridSearcher, SearchResponse
 from findpaper.sync import SyncLockError, acquire_sync_lock, run_fast_sync, sync_folders
 
 
-def format_metadata_preview(doc: DocumentRecord) -> str:
+def format_metadata_preview(doc: DocumentRecord, *, lang: str = "en") -> str:
     """Format a DocumentRecord into Rich markup for the right-hand preview pane."""
     title = escape(doc.title or doc.file_name)
     lines: list[str] = [f"[bold cyan]{title}[/bold cyan]", ""]
 
-    lines.append(f"[bold]Tệp:[/bold] {escape(doc.file_name)}")
+    lines.append(f"[bold]{tr(lang, 'tui.preview.file')}:[/bold] {escape(doc.file_name)}")
     if doc.authors:
-        lines.append(f"[bold]Tác giả:[/bold] {escape(doc.authors)}")
+        lines.append(f"[bold]{tr(lang, 'tui.preview.authors')}:[/bold] {escape(doc.authors)}")
     if doc.year is not None:
-        lines.append(f"[bold]Năm:[/bold] {doc.year}")
+        lines.append(f"[bold]{tr(lang, 'tui.preview.year')}:[/bold] {doc.year}")
     if doc.total_pages is not None:
-        lines.append(f"[bold]Số trang:[/bold] {doc.total_pages}")
-    lines.append(f"[bold]Đường dẫn:[/bold] [dim]{escape(str(doc.file_path))}[/dim]")
+        lines.append(f"[bold]{tr(lang, 'tui.preview.pages')}:[/bold] {doc.total_pages}")
+    lines.append(
+        f"[bold]{tr(lang, 'tui.preview.path')}:[/bold] [dim]{escape(str(doc.file_path))}[/dim]"
+    )
 
     if doc.llm_summary:
-        lines.extend(["", "[bold magenta]Tóm tắt (LLM)[/bold magenta]", escape(doc.llm_summary)])
+        lines.extend(
+            [
+                "",
+                f"[bold magenta]{tr(lang, 'tui.preview.summary_llm')}[/bold magenta]",
+                escape(doc.llm_summary),
+            ]
+        )
     if doc.keywords:
-        lines.extend(["", f"[bold magenta]Từ khóa:[/bold magenta] {escape(doc.keywords)}"])
+        lines.extend(
+            [
+                "",
+                f"[bold magenta]{tr(lang, 'tui.preview.keywords')}:[/bold magenta] "
+                f"{escape(doc.keywords)}",
+            ]
+        )
 
     if doc.abstract:
         lines.extend(["", "[bold yellow]Abstract[/bold yellow]", escape(doc.abstract)])
@@ -57,15 +92,17 @@ class ResultItem(ListItem):
         *,
         match_source: str | None = None,
         score: float | None = None,
+        lang: str = "en",
     ) -> None:
         self.doc = doc
         self.match_source = match_source
         self.score = score
+        self.lang = lang
         super().__init__(Static(self._render_label(), markup=True))
 
     def _render_label(self) -> str:
         if self.match_source == "name":
-            badge = "[bold cyan][Tên][/bold cyan]"
+            badge = f"[bold cyan]{tr(self.lang, 'tui.badge_name')}[/bold cyan]"
         elif self.match_source == "semantic" and self.score is not None:
             badge = f"[bold green][{self.score:.2f}][/bold green]"
         else:
@@ -77,6 +114,265 @@ class ResultItem(ListItem):
             meta_parts.append(str(self.doc.year))
         meta = " · ".join(meta_parts)
         return f"{badge} {title}\n  [dim]{meta}[/dim]"
+
+
+_LANGUAGE_OPTIONS: list[tuple[str, str]] = [
+    ("English (en)", "en"),
+    ("Tiếng Việt (vi)", "vi"),
+]
+
+_PROVIDER_OPTIONS: list[tuple[str, str]] = [
+    ("Off (none)", "none"),
+    ("Gemini API (gemini)", "gemini"),
+    ("OpenRouter (openrouter)", "openrouter"),
+    ("Ollama Local (ollama)", "ollama"),
+]
+
+_ALL_SUGGESTED_MODELS: set[str] = {
+    model for models in SUGGESTED_LLM_MODELS.values() for model in models
+}
+
+
+def _api_key_status_markup(provider: str, api_key_env: str, lang: str) -> str:
+    if provider in ("none", "ollama"):
+        return tr(lang, "tui.settings.key_none")
+    probe = LLMConfig(provider=provider, api_key_env=api_key_env)  # type: ignore[arg-type]
+    env_name = probe.resolved_api_key_env
+    if probe.resolve_api_key():
+        return tr(lang, "tui.settings.key_ok", env=escape(env_name))
+    return tr(lang, "tui.settings.key_missing", env=escape(env_name))
+
+
+def _model_hint_text(provider: str, lang: str) -> str:
+    suggestions = SUGGESTED_LLM_MODELS.get(provider, ())
+    if not suggestions:
+        return tr(lang, "tui.settings.model_hint_off")
+    return tr(lang, "tui.settings.model_hint", models=escape(", ".join(suggestions)))
+
+
+class SettingsModal(ModalScreen[AppConfig | None]):
+    """Centered modal screen for editing and saving FindPaper settings."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("ctrl+s", "save", "Save"),
+    ]
+
+    CSS = """
+    SettingsModal {
+        align: center middle;
+    }
+    #settings-dialog {
+        width: 74;
+        max-width: 92%;
+        height: 85%;
+        max-height: 40;
+        border: round $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #settings-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    #settings-scroll {
+        height: 1fr;
+    }
+    .settings-section {
+        text-style: bold;
+        color: $warning;
+        margin-top: 1;
+    }
+    .settings-label {
+        margin-top: 1;
+        color: $text;
+    }
+    .settings-row {
+        height: auto;
+        align: left middle;
+        margin-top: 1;
+    }
+    .settings-row Static {
+        width: 1fr;
+    }
+    #settings-error {
+        color: $error;
+        height: auto;
+        margin-top: 1;
+    }
+    #settings-actions {
+        height: 3;
+        align: right middle;
+        margin-top: 1;
+    }
+    #settings-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, config: AppConfig) -> None:
+        super().__init__()
+        self._config = config
+
+    def compose(self) -> ComposeResult:
+        cfg = self._config
+        lang = cfg.ui.language
+        with Vertical(id="settings-dialog"):
+            yield Static(tr(lang, "tui.settings.title"), id="settings-title")
+            with VerticalScroll(id="settings-scroll"):
+                yield Static(tr(lang, "tui.settings.sec_ui"), classes="settings-section")
+                yield Static(tr(lang, "tui.settings.language"), classes="settings-label")
+                yield Select(
+                    _LANGUAGE_OPTIONS,
+                    value=cfg.ui.language,
+                    allow_blank=False,
+                    id="ui-language",
+                )
+
+                yield Static(tr(lang, "tui.settings.sec_llm"), classes="settings-section")
+                yield Static(tr(lang, "tui.settings.provider"), classes="settings-label")
+                yield Select(
+                    _PROVIDER_OPTIONS,
+                    value=cfg.llm.provider,
+                    allow_blank=False,
+                    id="llm-provider",
+                )
+                yield Static("Model", classes="settings-label")
+                yield Input(
+                    value=cfg.llm.model,
+                    placeholder="e.g. gemini-2.5-flash",
+                    id="llm-model",
+                )
+                yield Static(
+                    _model_hint_text(cfg.llm.provider, lang),
+                    id="llm-model-hint",
+                    markup=True,
+                )
+                with Horizontal(classes="settings-row"):
+                    yield Static(tr(lang, "tui.settings.rerank"))
+                    yield Switch(value=cfg.llm.rerank_enabled, id="llm-rerank")
+                yield Static(tr(lang, "tui.settings.timeout"), classes="settings-label")
+                yield Input(value=str(cfg.llm.timeout_seconds), id="llm-timeout")
+                yield Static(
+                    _api_key_status_markup(cfg.llm.provider, cfg.llm.api_key_env, lang),
+                    id="llm-key-status",
+                    markup=True,
+                )
+
+                yield Static(tr(lang, "tui.settings.sec_search"), classes="settings-section")
+                yield Static("score_threshold (0.0 - 1.0)", classes="settings-label")
+                yield Input(value=str(cfg.search.score_threshold), id="search-threshold")
+                yield Static("rerank_top_k", classes="settings-label")
+                yield Input(value=str(cfg.search.rerank_top_k), id="search-rerank-k")
+
+                yield Static(tr(lang, "tui.settings.sec_indexing"), classes="settings-section")
+                yield Static("max_pages", classes="settings-label")
+                yield Input(value=str(cfg.indexing.max_pages), id="indexing-max-pages")
+                yield Static("max_file_size_mb", classes="settings-label")
+                yield Input(value=str(cfg.indexing.max_file_size_mb), id="indexing-max-size")
+
+            yield Static("", id="settings-error")
+            with Horizontal(id="settings-actions"):
+                yield Button(tr(lang, "tui.settings.btn_cancel"), id="btn-cancel")
+                yield Button(tr(lang, "tui.settings.btn_reset"), id="btn-reset")
+                yield Button(tr(lang, "tui.settings.btn_save"), id="btn-save", variant="primary")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "llm-provider" or not isinstance(event.value, str):
+            return
+        lang = self._config.ui.language
+        provider = event.value
+        self.query_one("#llm-model-hint", Static).update(_model_hint_text(provider, lang))
+        self.query_one("#llm-key-status", Static).update(
+            _api_key_status_markup(provider, self._config.llm.api_key_env, lang)
+        )
+        model_input = self.query_one("#llm-model", Input)
+        current_model = model_input.value.strip()
+        if provider == "none":
+            if current_model in _ALL_SUGGESTED_MODELS:
+                model_input.value = ""
+        elif not current_model or current_model in _ALL_SUGGESTED_MODELS:
+            suggestions = SUGGESTED_LLM_MODELS.get(provider, ())
+            if suggestions:
+                model_input.value = suggestions[0]
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-cancel":
+            self.action_cancel()
+        elif event.button.id == "btn-reset":
+            self._reset_to_defaults()
+        elif event.button.id == "btn-save":
+            self.action_save()
+
+    def _reset_to_defaults(self) -> None:
+        defaults = AppConfig(paths=self._config.paths)
+        self.query_one("#ui-language", Select).value = defaults.ui.language
+        self.query_one("#llm-provider", Select).value = defaults.llm.provider
+        self.query_one("#llm-model", Input).value = defaults.llm.model
+        self.query_one("#llm-rerank", Switch).value = defaults.llm.rerank_enabled
+        self.query_one("#llm-timeout", Input).value = str(defaults.llm.timeout_seconds)
+        self.query_one("#search-threshold", Input).value = str(defaults.search.score_threshold)
+        self.query_one("#search-rerank-k", Input).value = str(defaults.search.rerank_top_k)
+        self.query_one("#indexing-max-pages", Input).value = str(defaults.indexing.max_pages)
+        self.query_one("#indexing-max-size", Input).value = str(defaults.indexing.max_file_size_mb)
+        self.query_one("#settings-error", Static).update("")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        error_box = self.query_one("#settings-error", Static)
+        lang = self._config.ui.language
+        try:
+            ui_language = str(self.query_one("#ui-language", Select).value)
+            provider = str(self.query_one("#llm-provider", Select).value)
+            model_raw = self.query_one("#llm-model", Input).value.strip()
+            rerank_enabled = self.query_one("#llm-rerank", Switch).value
+            timeout_val = float(self.query_one("#llm-timeout", Input).value.strip())
+            threshold_val = float(self.query_one("#search-threshold", Input).value.strip())
+            rerank_k_val = int(self.query_one("#search-rerank-k", Input).value.strip())
+            max_pages_val = int(self.query_one("#indexing-max-pages", Input).value.strip())
+            max_size_val = int(self.query_one("#indexing-max-size", Input).value.strip())
+
+            new_ui = UIConfig.model_validate({"language": ui_language})
+            new_indexing = IndexingConfig(
+                max_pages=max_pages_val,
+                max_file_size_mb=max_size_val,
+            )
+            search_data = self._config.search.model_dump()
+            search_data.update(
+                {
+                    "score_threshold": threshold_val,
+                    "rerank_top_k": rerank_k_val,
+                }
+            )
+            new_search = SearchConfig.model_validate(search_data)
+
+            llm_data = self._config.llm.model_dump()
+            llm_data.update(
+                {
+                    "provider": provider,
+                    "model": "" if provider == "none" else model_raw,
+                    "rerank_enabled": rerank_enabled,
+                    "timeout_seconds": timeout_val,
+                }
+            )
+            new_llm = LLMConfig.model_validate(llm_data)
+
+            new_config = AppConfig(
+                ui=new_ui,
+                indexing=new_indexing,
+                search=new_search,
+                llm=new_llm,
+                paths=self._config.paths,
+            )
+            save_config(new_config, self._config.paths.config_path)
+        except (ValueError, ValidationError) as exc:
+            error_box.update(tr(lang, "tui.settings.invalid", err=exc))
+            return
+
+        self.dismiss(new_config)
 
 
 class FindPaperApp(App[None]):
@@ -95,6 +391,10 @@ class FindPaperApp(App[None]):
     #right-pane {
         width: 54%;
         padding: 1 2;
+        border: solid transparent;
+    }
+    #right-pane:focus {
+        border: solid $accent;
     }
     #search-input {
         margin: 1 0 0 0;
@@ -106,6 +406,10 @@ class FindPaperApp(App[None]):
     }
     #results-list {
         height: 1fr;
+        border: solid transparent;
+    }
+    #results-list:focus {
+        border: solid $accent;
     }
     #status-bar {
         height: 1;
@@ -116,14 +420,23 @@ class FindPaperApp(App[None]):
     """
 
     BINDINGS = [
-        Binding("/", "focus_search", "Tìm"),
-        Binding("j", "cursor_down", "Xuống", show=False),
-        Binding("k", "cursor_up", "Lên", show=False),
-        Binding("t", "toggle_threshold", "Ngưỡng"),
-        Binding("f", "cycle_folder", "Thư mục"),
+        Binding("/", "focus_search", "Search"),
+        Binding("j", "nav_down", "Down", show=False),
+        Binding("k", "nav_up", "Up", show=False),
+        Binding("h", "focus_left_pane", "Left", show=False),
+        Binding("l", "focus_right_pane", "Right", show=False),
+        Binding("g", "nav_top", "Top", show=False),
+        Binding("G", "nav_bottom", "Bottom", show=False),
+        Binding("ctrl+h", "focus_left_pane", "Left", show=False, priority=True),
+        Binding("ctrl+l", "focus_right_pane", "Right", show=False, priority=True),
+        Binding("ctrl+j", "toggle_pane", "Switch Pane", show=False, priority=True),
+        Binding("ctrl+k", "toggle_pane", "Switch Pane", show=False, priority=True),
+        Binding("t", "toggle_threshold", "Threshold"),
+        Binding("f", "cycle_folder", "Folder"),
         Binding("r", "trigger_sync", "Sync"),
-        Binding("q", "quit", "Thoát"),
-        Binding("escape", "quit", "Thoát", show=False),
+        Binding("s", "open_settings", "Settings"),
+        Binding("q", "quit", "Quit"),
+        Binding("escape", "quit", "Quit", show=False),
     ]
 
     def __init__(
@@ -155,6 +468,9 @@ class FindPaperApp(App[None]):
         self._last_semantic_query = ""
         self._last_filtered_out = 0
 
+    def _t(self, key: str, **kwargs: object) -> str:
+        return tr(self.config.ui.language, key, **kwargs)
+
     @property
     def active_folder(self) -> WatchedFolder | None:
         if self._active_folder_index is None:
@@ -173,17 +489,23 @@ class FindPaperApp(App[None]):
         with Horizontal(id="main"):
             with Vertical(id="left-pane"):
                 yield Input(
-                    placeholder="Gõ lọc tên · Enter tìm ngữ nghĩa (Vi ↔ En)...",
+                    placeholder=self._t("tui.search_placeholder"),
                     id="search-input",
                 )
                 yield Static("", id="results-meta")
                 yield ListView(id="results-list")
             with VerticalScroll(id="right-pane"):
                 yield Static("", id="preview-content", markup=True)
-        yield Static("Sẵn sàng", id="status-bar")
+        yield Static(self._t("tui.status_ready"), id="status-bar")
         yield Footer()
 
+    def run(self, **kwargs: object) -> None:
+        """Run the TUI with mouse tracking disabled by default."""
+        kwargs.setdefault("mouse", False)
+        super().run(**kwargs)  # type: ignore[arg-type]
+
     def on_mount(self) -> None:
+        self.query_one("#right-pane", VerticalScroll).can_focus = True
         self._reload_folders()
         self._load_browse_or_name_results("")
         self.query_one("#search-input", Input).focus()
@@ -208,12 +530,12 @@ class FindPaperApp(App[None]):
 
     def _folder_label(self) -> str:
         folder = self.active_folder
-        return folder.path.name if folder is not None else "Tất cả"
+        return folder.path.name if folder is not None else self._t("tui.folder_all")
 
     def _threshold_label(self) -> str:
         if self._use_threshold:
-            return f"Ngưỡng: {self.config.search.score_threshold:.2f}"
-        return "Ngưỡng: Tắt"
+            return self._t("tui.threshold_on", val=self.config.search.score_threshold)
+        return self._t("tui.threshold_off")
 
     def _update_meta(self, prefix: str) -> None:
         text = f"{prefix} · {self._folder_label()} · {self._threshold_label()}"
@@ -235,15 +557,16 @@ class FindPaperApp(App[None]):
         preview = self.query_one("#preview-content", Static)
         if items:
             list_view.index = 0
-            preview.update(format_metadata_preview(items[0].doc))
+            preview.update(format_metadata_preview(items[0].doc, lang=self.config.ui.language))
         elif empty_preview is not None:
             preview.update(empty_preview)
         else:
-            preview.update("[dim]Không có tài liệu nào để hiển thị.[/dim]")
+            preview.update(self._t("tui.empty_preview"))
 
     def _load_browse_or_name_results(self, query: str) -> None:
         cleaned = query.strip()
         folder_id = self.active_folder_id
+        lang = self.config.ui.language
         with Database(self.config.paths.db_path) as db:
             if not cleaned:
                 docs = [
@@ -251,31 +574,23 @@ class FindPaperApp(App[None]):
                     for d in db.list_documents(folder_id=folder_id)
                     if d.index_status == "indexed"
                 ]
-                items = [ResultItem(doc) for doc in docs[:100]]
-                empty_msg = (
-                    "[dim]Chưa có tài liệu nào được đánh chỉ mục.\n"
-                    "Chạy 'findpaper add <thư_mục>' và 'findpaper sync' hoặc nhấn 'r'.[/dim]"
-                    if not docs
-                    else None
-                )
+                items = [ResultItem(doc, lang=lang) for doc in docs[:100]]
+                empty_msg = self._t("tui.empty_index") if not docs else None
                 self._populate_results(
                     items,
-                    meta_prefix=f"{len(docs)} tài liệu",
+                    meta_prefix=self._t("tui.doc_count", count=len(docs)),
                     empty_preview=empty_msg,
                 )
             else:
                 matches = db.search_documents_by_name(cleaned, folder_id=folder_id, limit=50)
                 items = [
-                    ResultItem(m.document, match_source="name", score=m.score)
+                    ResultItem(m.document, match_source="name", score=m.score, lang=lang)
                     for m in matches
                 ]
                 self._populate_results(
                     items,
-                    meta_prefix=f"Lọc tên: {len(items)}",
-                    empty_preview=(
-                        f"[dim]Không khớp tên file/tiêu đề cho '{escape(cleaned)}'.\n"
-                        "Nhấn Enter để tìm kiếm ngữ nghĩa.[/dim]"
-                    ),
+                    meta_prefix=self._t("tui.name_filter", count=len(items)),
+                    empty_preview=self._t("tui.no_name_match", query=escape(cleaned)),
                 )
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -303,7 +618,7 @@ class FindPaperApp(App[None]):
             return
         self._semantic_active = True
         self._last_semantic_query = query
-        self._update_meta("Đang tìm kiếm ngữ nghĩa...")
+        self._update_meta(self._t("tui.searching"))
         self._semantic_search_worker(query, self.active_folder_id, self._use_threshold)
 
     @work(thread=True, exclusive=True, group="semantic_search")
@@ -334,29 +649,34 @@ class FindPaperApp(App[None]):
         self.call_from_thread(self._apply_semantic_response, response)
 
     def _on_semantic_search_error(self, message: str) -> None:
-        self._update_meta("Lỗi nạp model ONNX")
-        self._set_status(f"Lỗi model ONNX: {message}")
+        self._update_meta(self._t("tui.onnx_error_meta"))
+        self._set_status(self._t("tui.onnx_error_status", msg=message))
 
     def _apply_semantic_response(self, response: SearchResponse) -> None:
         if response.query != self._last_semantic_query:
             return
         self._last_filtered_out = response.filtered_out_count
+        lang = self.config.ui.language
 
         items: list[ResultItem] = []
         for hit in response.name_matches:
-            items.append(ResultItem(hit.document, match_source="name", score=hit.score))
+            items.append(
+                ResultItem(hit.document, match_source="name", score=hit.score, lang=lang)
+            )
         for hit in response.semantic_matches:
-            items.append(ResultItem(hit.document, match_source="semantic", score=hit.score))
+            items.append(
+                ResultItem(hit.document, match_source="semantic", score=hit.score, lang=lang)
+            )
 
         empty_msg: str | None = None
         if not items and response.filtered_out_count > 0 and response.threshold is not None:
-            empty_msg = (
-                f"[yellow]Không có kết quả vượt ngưỡng {response.threshold:.2f}.[/yellow]\n"
-                f"Có {response.filtered_out_count} ứng viên bị lọc.\n\n"
-                "Nhấn phím [bold]t[/bold] để tắt bộ lọc ngưỡng."
+            empty_msg = self._t(
+                "tui.below_threshold",
+                threshold=response.threshold,
+                count=response.filtered_out_count,
             )
 
-        meta_prefix = f"{len(items)} kết quả ({response.elapsed_ms:.0f} ms)"
+        meta_prefix = self._t("tui.results_count", count=len(items), ms=response.elapsed_ms)
         if response.llm_reranked:
             meta_prefix += " · LLM"
         self._populate_results(items, meta_prefix=meta_prefix, empty_preview=empty_msg)
@@ -366,7 +686,7 @@ class FindPaperApp(App[None]):
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if isinstance(event.item, ResultItem):
             self.query_one("#preview-content", Static).update(
-                format_metadata_preview(event.item.doc)
+                format_metadata_preview(event.item.doc, lang=self.config.ui.language)
             )
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
@@ -375,19 +695,19 @@ class FindPaperApp(App[None]):
         doc = event.item.doc
         try:
             self._opener(doc.file_path)
-            self._set_status(f"Đã mở: {doc.file_name}")
+            self._set_status(self._t("tui.opened", name=doc.file_name))
         except OpenPdfError as exc:
             self._set_status(str(exc))
             self.notify(str(exc), severity="error")
 
     @work(thread=True, group="preload")
     def _preload_models_worker(self) -> None:
-        self.call_from_thread(self._set_status, "Đang nạp model ONNX vào RAM...")
+        self.call_from_thread(self._set_status, self._t("tui.onnx_loading"))
         try:
             self._model_manager.preload()
-            self.call_from_thread(self._set_status, "ONNX sẵn sàng")
+            self.call_from_thread(self._set_status, self._t("tui.onnx_ready"))
         except ModelLoadError as exc:
-            self.call_from_thread(self._set_status, f"Chưa nạp được ONNX: {exc}")
+            self.call_from_thread(self._set_status, self._t("tui.onnx_failed", msg=exc))
 
     @work(thread=True, exclusive=True, group="bg_sync")
     def _background_sync_worker(self) -> None:
@@ -401,7 +721,7 @@ class FindPaperApp(App[None]):
                     max_file_size_mb=self.config.indexing.max_file_size_mb,
                 )
         except SyncLockError:
-            self.call_from_thread(self._set_status, "Sync đang chạy ở tiến trình khác")
+            self.call_from_thread(self._set_status, self._t("tui.sync_locked"))
             return
 
         if fast.deleted or fast.renamed:
@@ -412,7 +732,7 @@ class FindPaperApp(App[None]):
                 self.call_from_thread(self._background_enrich_worker)
             return
 
-        self.call_from_thread(self._set_status, "Đang đồng bộ nền...")
+        self.call_from_thread(self._set_status, self._t("tui.sync_running"))
         try:
             with Database(self.config.paths.db_path) as db:
                 report = sync_folders(
@@ -427,14 +747,11 @@ class FindPaperApp(App[None]):
                 )
             extracted = report.extraction.extracted_count if report.extraction else 0
             self.call_from_thread(self._refresh_after_sync)
-            self.call_from_thread(
-                self._set_status,
-                f"Đồng bộ nền xong (+{extracted} tài liệu)",
-            )
+            self.call_from_thread(self._set_status, self._t("tui.sync_done", count=extracted))
             if self._enable_background_enrich and self.config.llm.is_enabled:
                 self.call_from_thread(self._background_enrich_worker)
         except (SyncLockError, ModelLoadError) as exc:
-            self.call_from_thread(self._set_status, f"Đồng bộ nền tạm dừng: {exc}")
+            self.call_from_thread(self._set_status, self._t("tui.sync_paused", msg=exc))
 
     @work(thread=True, exclusive=True, group="bg_enrich")
     def _background_enrich_worker(self) -> None:
@@ -455,10 +772,10 @@ class FindPaperApp(App[None]):
             self.call_from_thread(self._refresh_after_sync)
             self.call_from_thread(
                 self._set_status,
-                f"LLM đã làm giàu +{report.enriched} tài liệu",
+                self._t("tui.enrich_done", count=report.enriched),
             )
         elif report.stopped_reason == "rate_limited":
-            self.call_from_thread(self._set_status, "LLM tạm dừng do giới hạn 429")
+            self.call_from_thread(self._set_status, self._t("tui.enrich_429"))
 
     def _refresh_after_sync(self) -> None:
         self._reload_folders()
@@ -475,16 +792,61 @@ class FindPaperApp(App[None]):
     def action_focus_search(self) -> None:
         self.query_one("#search-input", Input).focus()
 
+    def action_focus_left_pane(self) -> None:
+        self.query_one("#results-list", ListView).focus()
+
+    def action_focus_right_pane(self) -> None:
+        self.query_one("#right-pane", VerticalScroll).focus()
+
+    def action_toggle_pane(self) -> None:
+        right_pane = self.query_one("#right-pane", VerticalScroll)
+        if right_pane.has_focus:
+            self.query_one("#results-list", ListView).focus()
+        else:
+            right_pane.focus()
+
+    def action_nav_down(self) -> None:
+        right_pane = self.query_one("#right-pane", VerticalScroll)
+        if right_pane.has_focus:
+            right_pane.scroll_down(animate=False)
+        else:
+            self.query_one("#results-list", ListView).action_cursor_down()
+
+    def action_nav_up(self) -> None:
+        right_pane = self.query_one("#right-pane", VerticalScroll)
+        if right_pane.has_focus:
+            right_pane.scroll_up(animate=False)
+        else:
+            self.query_one("#results-list", ListView).action_cursor_up()
+
+    def action_nav_top(self) -> None:
+        right_pane = self.query_one("#right-pane", VerticalScroll)
+        if right_pane.has_focus:
+            right_pane.scroll_home(animate=False)
+        else:
+            list_view = self.query_one("#results-list", ListView)
+            if len(list_view.children) > 0:
+                list_view.index = 0
+
+    def action_nav_bottom(self) -> None:
+        right_pane = self.query_one("#right-pane", VerticalScroll)
+        if right_pane.has_focus:
+            right_pane.scroll_end(animate=False)
+        else:
+            list_view = self.query_one("#results-list", ListView)
+            if len(list_view.children) > 0:
+                list_view.index = len(list_view.children) - 1
+
     def action_cursor_down(self) -> None:
-        self.query_one("#results-list", ListView).action_cursor_down()
+        self.action_nav_down()
 
     def action_cursor_up(self) -> None:
-        self.query_one("#results-list", ListView).action_cursor_up()
+        self.action_nav_up()
 
     def action_toggle_threshold(self) -> None:
         self._use_threshold = not self._use_threshold
         if self._semantic_active and self._last_semantic_query:
-            self._update_meta("Đang cập nhật theo ngưỡng...")
+            self._update_meta(self._t("tui.threshold_updating"))
             self._semantic_search_worker(
                 self._last_semantic_query,
                 self.active_folder_id,
@@ -506,7 +868,7 @@ class FindPaperApp(App[None]):
             self._active_folder_index = None
 
         if self._semantic_active and self._last_semantic_query:
-            self._update_meta("Đang lọc theo thư mục...")
+            self._update_meta(self._t("tui.folder_updating"))
             self._semantic_search_worker(
                 self._last_semantic_query,
                 self.active_folder_id,
@@ -517,5 +879,16 @@ class FindPaperApp(App[None]):
             self._load_browse_or_name_results(query)
 
     def action_trigger_sync(self) -> None:
-        self._set_status("Đang kiểm tra đồng bộ...")
+        self._set_status(self._t("tui.sync_checking"))
         self._background_sync_worker()
+
+    def action_open_settings(self) -> None:
+        self.push_screen(SettingsModal(self.config), self._on_settings_saved)
+
+    def _on_settings_saved(self, new_config: AppConfig | None) -> None:
+        if new_config is None:
+            return
+        self.config = new_config
+        self.query_one("#search-input", Input).placeholder = self._t("tui.search_placeholder")
+        self._set_status(self._t("tui.settings_saved", path=new_config.paths.config_path))
+        self._refresh_after_sync()

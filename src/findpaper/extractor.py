@@ -378,7 +378,7 @@ def _classify_heading(line: str) -> tuple[str | None, str | None]:
     if not stripped or len(stripped) > 120:
         return None, None
 
-    # Check inline forms like "Abstract: ...", "Tóm tắt—..."
+    # Check inline forms like "Abstract: ..." or the Vietnamese equivalent "Tom tat..."
     inline_match = re.match(
         r"^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)\s*[.)\-–—:]\s*)?"
         r"([A-Za-zÀ-ỹ\s]+?)\s*[:\-–—]\s+(.+)$",

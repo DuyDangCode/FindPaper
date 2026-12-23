@@ -5,7 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from findpaper.config import AppPaths, ConfigError, _load_dotenv_file, load_config
+from findpaper.config import (
+    AppConfig,
+    AppPaths,
+    ConfigError,
+    IndexingConfig,
+    LLMConfig,
+    SearchConfig,
+    _load_dotenv_file,
+    load_config,
+    save_config,
+    update_config_field,
+)
 
 
 def _clear_xdg_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,3 +200,72 @@ def test_load_dotenv_file_parses_and_respects_existing_env(
     assert os.environ.get("FP_TEST_KEY_1") == "val1"
     assert os.environ.get("FP_TEST_QUOTED") == "hello world"
     assert os.environ.get("FP_TEST_EXISTING") == "from-shell"
+
+
+def test_save_config_round_trip_without_paths_or_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("GEMINI_API_KEY", "super-secret-value")
+
+    paths = AppPaths.from_env()
+    cfg = AppConfig(
+        indexing=IndexingConfig(max_pages=42, max_file_size_mb=80),
+        search=SearchConfig(score_threshold=0.45, rerank_top_k=20),
+        llm=LLMConfig(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            rerank_enabled=False,
+            timeout_seconds=6.5,
+        ),
+        paths=paths,
+    )
+
+    saved = save_config(cfg)
+    assert saved == paths.config_path
+    raw = saved.read_text(encoding="utf-8")
+    assert "[paths]" not in raw
+    assert "super-secret-value" not in raw
+
+    reloaded = load_config(saved)
+    assert reloaded.indexing == cfg.indexing
+    assert reloaded.search == cfg.search
+    assert reloaded.llm == cfg.llm
+
+
+def test_update_config_field_types_and_errors(tmp_path: Path) -> None:
+    paths = AppPaths(
+        config_dir=tmp_path / "cfg",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+    )
+    cfg = AppConfig(paths=paths)
+
+    cfg = update_config_field(cfg, "ui.language", "vi")
+    assert cfg.ui.language == "vi"
+
+    cfg = update_config_field(cfg, "indexing.max_pages", "50")
+    assert cfg.indexing.max_pages == 50
+
+    cfg = update_config_field(cfg, "search.score_threshold", "0.42")
+    assert cfg.search.score_threshold == pytest.approx(0.42)
+
+    cfg = update_config_field(cfg, "llm.rerank_enabled", "false")
+    assert cfg.llm.rerank_enabled is False
+
+    cfg = update_config_field(cfg, "llm.provider", "gemini")
+    assert cfg.llm.provider == "gemini"
+
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "badkey", "1")
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "unknown.field", "1")
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "indexing.unknown", "1")
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "search.score_threshold", "1.5")
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "llm.rerank_enabled", "maybe")

@@ -28,7 +28,7 @@ def test_cli_version(isolated_env: Path) -> None:
 def test_cli_folders_empty(isolated_env: Path) -> None:
     result = runner.invoke(app, ["folders"])
     assert result.exit_code == 0
-    assert "Chưa có thư mục nào được đăng ký" in result.stdout
+    assert "No folders registered yet" in result.stdout
 
 
 def test_cli_add_multiple_and_duplicate(isolated_env: Path) -> None:
@@ -41,8 +41,8 @@ def test_cli_add_multiple_and_duplicate(isolated_env: Path) -> None:
     res = runner.invoke(app, ["add", str(d1), str(d2)])
     assert res.exit_code == 0
     out = " ".join(res.stdout.split())
-    assert "phát hiện 1 file PDF" in out
-    assert "phát hiện 0 file PDF" in out
+    assert "1 PDF files found" in out
+    assert "0 PDF files found" in out
     assert "findpaper sync" in out
 
     dup = runner.invoke(app, ["add", str(d1)])
@@ -75,7 +75,7 @@ def test_cli_add_parent_auto_absorbs_children(isolated_env: Path) -> None:
 
     res = runner.invoke(app, ["add", str(parent)])
     assert res.exit_code == 0
-    assert "Đã tự động gộp thư mục con" in res.stdout
+    assert "Automatically merged child folders" in res.stdout
     assert str(child.resolve()) in res.stdout
 
 
@@ -93,17 +93,17 @@ def test_cli_folders_and_status_and_remove(isolated_env: Path) -> None:
     folders_res = runner.invoke(app, ["folders"])
     assert folders_res.exit_code == 0
     assert "OK" in folders_res.stdout
-    assert "Không tồn tại" in folders_res.stdout
+    assert "Missing" in folders_res.stdout
 
     status_res = runner.invoke(app, ["status"])
     assert status_res.exit_code == 0
-    assert "Trạng thái chỉ mục FindPaper" in status_res.stdout
-    assert "1 không tồn tại trên đĩa" in status_res.stdout
+    assert "FindPaper Index Status" in status_res.stdout
+    assert "1 missing on disk" in status_res.stdout
     assert "none" in status_res.stdout
 
     rm_id = runner.invoke(app, ["remove", "1"])
     assert rm_id.exit_code == 0
-    assert "không bị xóa" in rm_id.stdout
+    assert "were not deleted" in rm_id.stdout
     assert pdf.exists()
 
     rm_path = runner.invoke(app, ["remove", str(d2)])
@@ -111,7 +111,7 @@ def test_cli_folders_and_status_and_remove(isolated_env: Path) -> None:
 
     rm_missing = runner.invoke(app, ["remove", "999"])
     assert rm_missing.exit_code == 1
-    assert "Không tìm thấy thư mục" in rm_missing.output
+    assert "Folder not found" in rm_missing.output
 
 
 def test_cli_broken_config_exits_with_error(isolated_env: Path) -> None:
