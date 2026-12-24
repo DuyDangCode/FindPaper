@@ -659,6 +659,16 @@ class FindPaperApp(App[None]):
         text = f"{prefix} · {self._folder_label()} · {self._threshold_label()}"
         self.query_one("#results-meta", Static).update(text)
 
+    def _sync_list_highlight(self) -> None:
+        list_view = self.query_one("#results-list", ListView)
+        if not list_view.children:
+            return
+        if list_view.index is None or list_view.index >= len(list_view.children):
+            list_view.index = 0
+        highlighted = list_view.highlighted_child
+        if highlighted is not None and not highlighted.highlighted:
+            highlighted.highlighted = True
+
     def _populate_results(
         self,
         items: list[ResultItem],
@@ -675,7 +685,9 @@ class FindPaperApp(App[None]):
         self._update_meta(meta_prefix)
         preview = self.query_one("#preview-content", Static)
         if items:
+            items[0].highlighted = True
             list_view.index = 0
+            self.call_after_refresh(self._sync_list_highlight)
             preview.update(format_metadata_preview(items[0].doc, lang=self.config.ui.language))
         elif empty_preview is not None:
             preview.update(empty_preview)

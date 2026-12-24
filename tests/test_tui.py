@@ -546,3 +546,39 @@ def test_tui_live_fuzzy_filter_and_fuzzy_settings_save(tmp_path: Path) -> None:
             assert reloaded.search.fuzzy_min_score == 80
 
     asyncio.run(_run())
+
+
+def test_tui_single_search_result_remains_highlighted(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    opened: list[Path] = []
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        opener=opened.append,
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            search_input = app.query_one("#search-input", Input)
+            search_input.value = "graph_theory"
+            await pilot.pause(0.1)
+
+            list_view = app.query_one("#results-list", ListView)
+            items = [child for child in list_view.children if isinstance(child, ResultItem)]
+            assert len(items) == 1
+            assert list_view.index == 0
+            assert items[0].highlighted is True
+            assert "-highlight" in items[0].classes
+
+            list_view.focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            assert len(opened) == 1
+            assert opened[0].name == "graph_theory.pdf"
+
+    asyncio.run(_run())
