@@ -291,6 +291,13 @@ class SettingsModal(ModalScreen[AppConfig | None]):
                 yield Input(value=str(cfg.search.score_threshold), id="search-threshold")
                 yield Static("rerank_top_k", classes="settings-label")
                 yield Input(value=str(cfg.search.rerank_top_k), id="search-rerank-k")
+                with Horizontal(classes="settings-row"):
+                    yield Static(tr(lang, "tui.settings.fuzzy_enabled"))
+                    yield Switch(value=cfg.search.fuzzy_enabled, id="search-fuzzy-enabled")
+                yield Static("fuzzy_max_edits (1 - 2)", classes="settings-label")
+                yield Input(value=str(cfg.search.fuzzy_max_edits), id="search-fuzzy-edits")
+                yield Static("fuzzy_min_score (50 - 100)", classes="settings-label")
+                yield Input(value=str(cfg.search.fuzzy_min_score), id="search-fuzzy-min-score")
 
                 yield Static(tr(lang, "tui.settings.sec_indexing"), classes="settings-section")
                 yield Static("max_pages", classes="settings-label")
@@ -398,6 +405,11 @@ class SettingsModal(ModalScreen[AppConfig | None]):
         self.query_one("#llm-timeout", Input).value = str(defaults.llm.timeout_seconds)
         self.query_one("#search-threshold", Input).value = str(defaults.search.score_threshold)
         self.query_one("#search-rerank-k", Input).value = str(defaults.search.rerank_top_k)
+        self.query_one("#search-fuzzy-enabled", Switch).value = defaults.search.fuzzy_enabled
+        self.query_one("#search-fuzzy-edits", Input).value = str(defaults.search.fuzzy_max_edits)
+        self.query_one("#search-fuzzy-min-score", Input).value = str(
+            defaults.search.fuzzy_min_score
+        )
         self.query_one("#indexing-max-pages", Input).value = str(defaults.indexing.max_pages)
         self.query_one("#indexing-max-size", Input).value = str(defaults.indexing.max_file_size_mb)
         self.query_one("#settings-error", Static).update("")
@@ -416,6 +428,11 @@ class SettingsModal(ModalScreen[AppConfig | None]):
             timeout_val = float(self.query_one("#llm-timeout", Input).value.strip())
             threshold_val = float(self.query_one("#search-threshold", Input).value.strip())
             rerank_k_val = int(self.query_one("#search-rerank-k", Input).value.strip())
+            fuzzy_enabled = self.query_one("#search-fuzzy-enabled", Switch).value
+            fuzzy_edits_val = int(self.query_one("#search-fuzzy-edits", Input).value.strip())
+            fuzzy_min_score_val = int(
+                self.query_one("#search-fuzzy-min-score", Input).value.strip()
+            )
             max_pages_val = int(self.query_one("#indexing-max-pages", Input).value.strip())
             max_size_val = int(self.query_one("#indexing-max-size", Input).value.strip())
 
@@ -429,6 +446,9 @@ class SettingsModal(ModalScreen[AppConfig | None]):
                 {
                     "score_threshold": threshold_val,
                     "rerank_top_k": rerank_k_val,
+                    "fuzzy_enabled": fuzzy_enabled,
+                    "fuzzy_max_edits": fuzzy_edits_val,
+                    "fuzzy_min_score": fuzzy_min_score_val,
                 }
             )
             new_search = SearchConfig.model_validate(search_data)
@@ -681,7 +701,14 @@ class FindPaperApp(App[None]):
                     empty_preview=empty_msg,
                 )
             else:
-                matches = db.search_documents_by_name(cleaned, folder_id=folder_id, limit=50)
+                matches = db.search_documents_by_name(
+                    cleaned,
+                    folder_id=folder_id,
+                    limit=50,
+                    fuzzy=self.config.search.fuzzy_enabled,
+                    fuzzy_max_edits=self.config.search.fuzzy_max_edits,
+                    fuzzy_min_score=self.config.search.fuzzy_min_score,
+                )
                 items = [
                     ResultItem(m.document, match_source="name", score=m.score, lang=lang)
                     for m in matches

@@ -102,6 +102,10 @@ class SearchConfig(BaseModel):
     reranker_model: str = "jinaai/jina-reranker-v2-base-multilingual"
     rrf_k: int = Field(default=60, ge=1)
     retrieval_top_k: int = Field(default=50, ge=1)
+    fuzzy_enabled: bool = True
+    fuzzy_max_edits: int = Field(default=1, ge=1, le=2)
+    fuzzy_min_score: int = Field(default=75, ge=50, le=100)
+    fuzzy_min_term_length: int = Field(default=4, ge=2, le=10)
 
 
 class LLMConfig(BaseModel):

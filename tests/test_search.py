@@ -381,3 +381,170 @@ def test_find_similar_to_pdf_indexed_and_external(tmp_path: Path) -> None:
         res_ext = searcher.find_similar_to_pdf(ext_pdf, top_k=5)
         assert res_ext.source_doc_id is None
         assert res_ext.matches[0].document.id == id_diff
+
+
+def test_fuzzy_search_expands_typos_below_bm25_and_reranks(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        search=SearchConfig(
+            score_threshold=0.40,
+            rerank_top_k=30,
+            fuzzy_enabled=True,
+            fuzzy_max_edits=1,
+            fuzzy_min_score=75,
+        ),
+        paths=AppPaths(
+            config_dir=tmp_path / "cfg",
+            data_dir=tmp_path / "data",
+            cache_dir=tmp_path / "cache",
+        ),
+    )
+    papers = tmp_path / "papers"
+    papers.mkdir()
+
+    embedder = _KeywordEmbedder()
+    reranker = _FixedReranker(
+        {
+            "Transformer Guide": 0.90,
+            "Attention Study": 0.72,
+            "Noise Paper": 0.15,
+        }
+    )
+
+    with Database(cfg.paths.db_path) as db:
+        fid = db.add_folder(papers).folder.id
+        id_transformer = _add_doc(
+            db,
+            fid,
+            papers / "paper_a.pdf",
+            title="Transformer Guide",
+            abstract="Deep transformer architecture for sequence modeling.",
+        )
+        id_attention = _add_doc(
+            db,
+            fid,
+            papers / "paper_b.pdf",
+            title="Attention Study",
+            abstract="Self attention improves machine translation quality.",
+        )
+        _add_doc(
+            db,
+            fid,
+            papers / "paper_c.pdf",
+            title="Noise Paper",
+            abstract="Unrelated cooking notes about pasta.",
+        )
+
+        store = FaissVectorStore.load_or_create(cfg.paths.faiss_path, dim=4)
+        store.sync_with_db(db, embedder)
+
+        searcher = HybridSearcher(
+            db,
+            cfg,
+            vector_store=store,
+            embedder=embedder,
+            reranker=reranker,
+        )
+
+        # Typo in name_only finds the paper with score below exact tier (0.75)
+        name_hits = searcher.search("transfromer", name_only=True)
+        assert [h.document.id for h in name_hits.name_matches] == [id_transformer]
+        assert 0.45 <= name_hits.name_matches[0].score <= 0.70
+
+        # Full pipeline expands typo via fts5vocab and reranks through Cross-Encoder
+        res = searcher.search("transfromer attenton")
+        assert [h.document.id for h in res.semantic_matches] == [id_transformer, id_attention]
+        assert res.semantic_matches[0].score == 0.90
+        assert reranker.calls >= 1
+
+        # fuzzy_max_edits=2 catches 2-edit typo that max_edits=1 misses in name_only
+        name_2_miss = searcher.search("trnsfrmer", name_only=True)
+        assert name_2_miss.name_matches == ()
+
+        cfg_edits2 = cfg.model_copy(
+            update={
+                "search": cfg.search.model_copy(
+                    update={"fuzzy_max_edits": 2, "fuzzy_min_score": 70}
+                )
+            }
+        )
+        searcher_edits2 = HybridSearcher(
+            db,
+            cfg_edits2,
+            vector_store=store,
+            embedder=embedder,
+            reranker=reranker,
+        )
+        name_2_hit = searcher_edits2.search("trnsfrmer", name_only=True)
+        assert [h.document.id for h in name_2_hit.name_matches] == [id_transformer]
+
+        # Disabling fuzzy disables typo fallback in both name_only and BM25 expansion
+        cfg_off = cfg.model_copy(
+            update={"search": cfg.search.model_copy(update={"fuzzy_enabled": False})}
+        )
+        searcher_off = HybridSearcher(
+            db,
+            cfg_off,
+            vector_store=store,
+            embedder=embedder,
+            reranker=reranker,
+        )
+        assert searcher_off.search("transfromer", name_only=True).name_matches == ()
+        # No exact BM25 hit for "transfromer" when fuzzy is disabled
+        assert db.search_sections_bm25("transfromer") == []
+
+
+def test_fuzzy_candidates_are_placed_below_bm25_before_rrf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = AppConfig(
+        search=SearchConfig(score_threshold=0.0, rerank_top_k=10, fuzzy_enabled=True),
+        paths=AppPaths(
+            config_dir=tmp_path / "cfg",
+            data_dir=tmp_path / "data",
+            cache_dir=tmp_path / "cache",
+        ),
+    )
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    captured_lexical: list[int] = []
+
+    import findpaper.search as search_mod
+
+    orig_rrf = search_mod.rrf_fuse
+
+    def _spy_rrf(bm25_ids, dense_ids, **kwargs):
+        captured_lexical.clear()
+        captured_lexical.extend(bm25_ids)
+        return orig_rrf(bm25_ids, dense_ids, **kwargs)
+
+    monkeypatch.setattr(search_mod, "rrf_fuse", _spy_rrf)
+
+    reranker = _FixedReranker({"Exact Paper": 0.80, "Fuzzy Paper": 0.60})
+    with Database(cfg.paths.db_path) as db:
+        fid = db.add_folder(papers).folder.id
+        id_exact = _add_doc(
+            db,
+            fid,
+            papers / "exact.pdf",
+            title="Exact Paper",
+            abstract="This study evaluates neural networks.",
+        )
+        id_fuzzy = _add_doc(
+            db,
+            fid,
+            papers / "fuzzy.pdf",
+            title="Fuzzy Paper",
+            abstract="This study uses transformer encoders.",
+        )
+        # No FAISS vectors so ordering is purely lexical (BM25 -> Fuzzy)
+        store = FaissVectorStore.load_or_create(cfg.paths.faiss_path, dim=4)
+        searcher = HybridSearcher(
+            db,
+            cfg,
+            vector_store=store,
+            embedder=_KeywordEmbedder(),
+            reranker=reranker,
+        )
+        # "neural" hits id_exact via BM25; "transfromer" hits id_fuzzy via fuzzy expansion
+        searcher.search("neural transfromer")
+        assert captured_lexical == [id_exact, id_fuzzy]

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from textual.containers import Vertical, VerticalScroll
-from textual.widgets import Input, ListView, Select, Static
+from textual.widgets import Input, ListView, Select, Static, Switch
 
 from findpaper.config import AppConfig, AppPaths, SearchConfig, load_config
 from findpaper.db import Database, DocumentSectionInput
@@ -500,5 +500,49 @@ def test_tui_settings_modal_keyboard_only_navigation_and_save(tmp_path: Path) ->
             assert reloaded.ui.language == "vi"
             assert reloaded.llm.provider == "gemini"
             assert reloaded.llm.rerank_enabled is False
+
+    asyncio.run(_run())
+
+
+def test_tui_live_fuzzy_filter_and_fuzzy_settings_save(tmp_path: Path) -> None:
+    cfg, _, _ = _setup_workspace(tmp_path)
+    app = FindPaperApp(
+        cfg,
+        embedder=_FakeEmbedder(),
+        reranker=_FakeReranker(),
+        enable_background_sync=False,
+        preload_models=False,
+    )
+
+    async def _run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            search_input = app.query_one("#search-input", Input)
+            search_input.value = "attenton"
+            await pilot.pause(0.1)
+
+            list_view = app.query_one("#results-list", ListView)
+            items = [child for child in list_view.children if isinstance(child, ResultItem)]
+            assert any(it.doc.file_name == "attention_paper.pdf" for it in items)
+
+            # Open Settings modal and update fuzzy settings
+            list_view.focus()
+            await pilot.press("s")
+            await pilot.pause(0.1)
+
+            screen = app.screen
+            screen.query_one("#search-fuzzy-edits", Input).value = "2"
+            screen.query_one("#search-fuzzy-min-score", Input).value = "80"
+            screen.query_one("#search-fuzzy-enabled", Switch).value = False
+            await pilot.press("ctrl+s")
+            await pilot.pause(0.1)
+
+            assert app.config.search.fuzzy_enabled is False
+            assert app.config.search.fuzzy_max_edits == 2
+            assert app.config.search.fuzzy_min_score == 80
+            reloaded = load_config(cfg.paths.config_path)
+            assert reloaded.search.fuzzy_enabled is False
+            assert reloaded.search.fuzzy_max_edits == 2
+            assert reloaded.search.fuzzy_min_score == 80
 
     asyncio.run(_run())
