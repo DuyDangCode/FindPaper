@@ -269,3 +269,30 @@ def test_update_config_field_types_and_errors(tmp_path: Path) -> None:
         update_config_field(cfg, "search.score_threshold", "1.5")
     with pytest.raises(ConfigError):
         update_config_field(cfg, "llm.rerank_enabled", "maybe")
+
+
+def test_fuzzy_config_defaults_and_validation(tmp_path: Path) -> None:
+    paths = AppPaths(
+        config_dir=tmp_path / "cfg",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+    )
+    cfg = AppConfig(paths=paths)
+    assert cfg.search.fuzzy_enabled is True
+    assert cfg.search.fuzzy_max_edits == 1
+    assert cfg.search.fuzzy_min_score == 75
+    assert cfg.search.fuzzy_min_term_length == 4
+
+    cfg = update_config_field(cfg, "search.fuzzy_enabled", "false")
+    assert cfg.search.fuzzy_enabled is False
+    cfg = update_config_field(cfg, "search.fuzzy_max_edits", "2")
+    assert cfg.search.fuzzy_max_edits == 2
+    cfg = update_config_field(cfg, "search.fuzzy_min_score", "80")
+    assert cfg.search.fuzzy_min_score == 80
+    cfg = update_config_field(cfg, "search.fuzzy_min_term_length", "5")
+    assert cfg.search.fuzzy_min_term_length == 5
+
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "search.fuzzy_max_edits", "3")
+    with pytest.raises(ConfigError):
+        update_config_field(cfg, "search.fuzzy_min_score", "20")

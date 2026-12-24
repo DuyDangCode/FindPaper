@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from findpaper.fuzzy import fold_text, fuzzy_name_score
+
 IndexStatus = Literal["pending", "indexed", "skipped", "error"]
 EnrichmentStatus = Literal["pending", "done", "error", "skipped"]
 SectionType = Literal[
@@ -145,11 +147,7 @@ class BM25SectionHit:
     score: float
 
 
-def _fold_text(text: str) -> str:
-    """Lowercase and strip Vietnamese/Unicode diacritics for fuzzy name matching."""
-    decomposed = unicodedata.normalize("NFD", text.lower())
-    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d")
+_fold_text = fold_text
 
 
 def _normalize_name_for_match(text: str) -> str:
@@ -362,6 +360,9 @@ class Database:
                     content_rowid='id',
                     tokenize='unicode61'
                 );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS document_sections_fts_vocab
+                    USING fts5vocab(document_sections_fts, row);
 
                 CREATE TRIGGER IF NOT EXISTS trg_document_sections_ai
                 AFTER INSERT ON document_sections BEGIN
@@ -825,14 +826,29 @@ class Database:
                 "INSERT INTO document_sections_fts(document_sections_fts) VALUES('rebuild')"
             )
 
+    def list_fts_vocab(self) -> list[tuple[str, int]]:
+        """Return (term, doc_freq) pairs from the FTS5 vocabulary table."""
+        rows = self._conn.execute(
+            "SELECT term, doc FROM document_sections_fts_vocab"
+        ).fetchall()
+        return [(str(row["term"]), int(row["doc"])) for row in rows]
+
     def search_documents_by_name(
         self,
         query: str,
         *,
         folder_id: int | None = None,
         limit: int = 20,
+        fuzzy: bool = False,
+        fuzzy_max_edits: int = 1,
+        fuzzy_min_score: int = 75,
     ) -> list[NameMatch]:
-        """Match indexed documents by file_name/stem or title (accent-insensitive)."""
+        """Match indexed documents by file_name/stem or title (accent-insensitive).
+
+        When ``fuzzy=True``, documents without an exact/substring/token match are
+        scored via bounded fuzzy matching over filename, title, and authors in
+        [0.45, 0.70] so they always rank below exact tiers (0.75..1.0).
+        """
         folded_query = _normalize_name_for_match(query)
         if not folded_query or limit <= 0:
             return []
@@ -878,22 +894,37 @@ class Database:
                     ):
                         best_score = max(best_score, 0.75)
 
+            if best_score == 0.0 and fuzzy and len(folded_query) >= 3:
+                fuzzy_candidates = list(candidates)
+                if doc.authors:
+                    fuzzy_candidates.append(_normalize_name_for_match(doc.authors))
+                for cand in fuzzy_candidates:
+                    if not cand:
+                        continue
+                    f_score = fuzzy_name_score(
+                        folded_query,
+                        query_tokens,
+                        cand,
+                        max_edits=fuzzy_max_edits,
+                        min_score=fuzzy_min_score,
+                    )
+                    if f_score > best_score:
+                        best_score = f_score
+
             if best_score > 0.0:
                 matches.append(NameMatch(document=doc, score=best_score))
 
         matches.sort(key=lambda m: (-m.score, m.document.file_name.lower()))
         return matches[:limit]
 
-    def search_sections_bm25(
+    def _execute_fts5_bm25(
         self,
-        query: str,
+        fts_query: str,
         *,
         folder_id: int | None = None,
         limit: int = 50,
         include_middle: bool = False,
     ) -> list[BM25SectionHit]:
-        """Run BM25 search over indexed document sections using SQLite FTS5."""
-        fts_query = build_fts5_query(query)
         if not fts_query or limit <= 0:
             return []
 
@@ -934,6 +965,52 @@ class Database:
             )
             for row in rows
         ]
+
+    def search_sections_bm25(
+        self,
+        query: str,
+        *,
+        folder_id: int | None = None,
+        limit: int = 50,
+        include_middle: bool = False,
+    ) -> list[BM25SectionHit]:
+        """Run BM25 search over indexed document sections using SQLite FTS5."""
+        return self._execute_fts5_bm25(
+            build_fts5_query(query),
+            folder_id=folder_id,
+            limit=limit,
+            include_middle=include_middle,
+        )
+
+    def search_sections_bm25_terms(
+        self,
+        terms: Sequence[str],
+        *,
+        folder_id: int | None = None,
+        limit: int = 50,
+        include_middle: bool = False,
+    ) -> list[BM25SectionHit]:
+        """Run BM25 search for an explicit list of expanded vocabulary terms."""
+        seen: set[str] = set()
+        escaped: list[str] = []
+        for term in terms:
+            cleaned = term.strip()
+            if not cleaned:
+                continue
+            low = cleaned.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            safe = cleaned.replace('"', '""')
+            escaped.append(f'"{safe}"')
+        if not escaped:
+            return []
+        return self._execute_fts5_bm25(
+            " OR ".join(escaped),
+            folder_id=folder_id,
+            limit=limit,
+            include_middle=include_middle,
+        )
 
     def list_indexable_sections(
         self,

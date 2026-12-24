@@ -404,6 +404,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "vi": "[yellow]! Chưa thiết lập biến môi trường {env}[/yellow]",
     },
     "tui.settings.sec_search": {"en": "Search", "vi": "Tìm kiếm (Search)"},
+    "tui.settings.fuzzy_enabled": {
+        "en": "Enable Fuzzy Search",
+        "vi": "Bật tìm kiếm mờ (Fuzzy Search)",
+    },
     "tui.settings.sec_indexing": {"en": "Indexing", "vi": "Đánh chỉ mục (Indexing)"},
     "tui.settings.btn_cancel": {"en": "Cancel (Esc)", "vi": "Hủy (Esc)"},
     "tui.settings.btn_reset": {"en": "Defaults", "vi": "Mặc định"},

@@ -11,8 +11,9 @@ from typing import Literal
 import numpy as np
 
 from findpaper.config import AppConfig
-from findpaper.db import Database, DocumentRecord, DocumentSectionRecord
+from findpaper.db import _FTS_TOKEN_RE, Database, DocumentRecord, DocumentSectionRecord
 from findpaper.extractor import extract_pdf
+from findpaper.fuzzy import expand_vocab_terms, fold_text
 from findpaper.llm_reranker import LLMReranker
 from findpaper.models import EmbeddingModel, ModelManager, RerankerModel
 from findpaper.vector_store import FaissVectorStore
@@ -215,17 +216,22 @@ class HybridSearcher:
                 elapsed_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        search_cfg = self.config.search
+
         # Stage 1: Fast file_name / title match (< 10ms)
-        raw_name_matches = self.db.search_documents_by_name(
-            cleaned,
-            folder_id=folder_id,
-            limit=top_k,
-        )
-        name_matches = tuple(
-            SearchHit(document=m.document, score=m.score, match_source="name")
-            for m in raw_name_matches
-        )
         if name_only:
+            raw_name_matches = self.db.search_documents_by_name(
+                cleaned,
+                folder_id=folder_id,
+                limit=top_k,
+                fuzzy=search_cfg.fuzzy_enabled,
+                fuzzy_max_edits=search_cfg.fuzzy_max_edits,
+                fuzzy_min_score=search_cfg.fuzzy_min_score,
+            )
+            name_matches = tuple(
+                SearchHit(document=m.document, score=m.score, match_source="name")
+                for m in raw_name_matches
+            )
             return SearchResponse(
                 query=cleaned,
                 name_matches=name_matches,
@@ -235,10 +241,21 @@ class HybridSearcher:
                 elapsed_ms=(time.perf_counter() - start) * 1000.0,
             )
 
-        retrieval_k = self.config.search.retrieval_top_k
+        raw_name_matches = self.db.search_documents_by_name(
+            cleaned,
+            folder_id=folder_id,
+            limit=top_k,
+            fuzzy=False,
+        )
+        name_matches = tuple(
+            SearchHit(document=m.document, score=m.score, match_source="name")
+            for m in raw_name_matches
+        )
+
+        retrieval_k = search_cfg.retrieval_top_k
         best_section_by_doc: dict[int, str] = {}
 
-        # Stage 2a: BM25 via SQLite FTS5
+        # Stage 2a: BM25 via SQLite FTS5 (+ Fuzzy placed below BM25 before RRF)
         bm25_hits = self.db.search_sections_bm25(
             cleaned,
             folder_id=folder_id,
@@ -254,6 +271,54 @@ class HybridSearcher:
             doc_id
             for doc_id, _ in sorted(bm25_best.items(), key=lambda item: (-item[1], item[0]))
         ][:retrieval_k]
+
+        if search_cfg.fuzzy_enabled:
+            fuzzy_doc_ids: list[int] = []
+            seen_fuzzy: set[int] = set()
+            query_tokens = _FTS_TOKEN_RE.findall(fold_text(cleaned))
+            expanded_terms = expand_vocab_terms(
+                query_tokens,
+                self.db.list_fts_vocab(),
+                max_edits=search_cfg.fuzzy_max_edits,
+                min_term_length=search_cfg.fuzzy_min_term_length,
+            )
+            if expanded_terms:
+                fuzzy_hits = self.db.search_sections_bm25_terms(
+                    expanded_terms,
+                    folder_id=folder_id,
+                    limit=retrieval_k * 2,
+                )
+                fuzzy_best: dict[int, float] = {}
+                for hit in fuzzy_hits:
+                    prev = fuzzy_best.get(hit.document_id)
+                    if prev is None or hit.score > prev:
+                        fuzzy_best[hit.document_id] = hit.score
+                        best_section_by_doc.setdefault(hit.document_id, hit.section_type)
+                for doc_id, _ in sorted(fuzzy_best.items(), key=lambda item: (-item[1], item[0])):
+                    if doc_id not in seen_fuzzy:
+                        seen_fuzzy.add(doc_id)
+                        fuzzy_doc_ids.append(doc_id)
+
+            fuzzy_name_hits = self.db.search_documents_by_name(
+                cleaned,
+                folder_id=folder_id,
+                limit=retrieval_k,
+                fuzzy=True,
+                fuzzy_max_edits=search_cfg.fuzzy_max_edits,
+                fuzzy_min_score=search_cfg.fuzzy_min_score,
+            )
+            for nm in fuzzy_name_hits:
+                if nm.document.id not in seen_fuzzy:
+                    seen_fuzzy.add(nm.document.id)
+                    fuzzy_doc_ids.append(nm.document.id)
+
+            bm25_set = set(bm25_doc_ids)
+            lexical_doc_ids = [
+                *bm25_doc_ids,
+                *(doc_id for doc_id in fuzzy_doc_ids if doc_id not in bm25_set),
+            ][:retrieval_k]
+        else:
+            lexical_doc_ids = bm25_doc_ids
 
         # Stage 2b: Dense Vector Search via FAISS
         dense_doc_ids: list[int] = []
@@ -289,7 +354,7 @@ class HybridSearcher:
 
         # Stage 2c: RRF Fusion + deduplicate Stage 1 matches
         fused = rrf_fuse(
-            bm25_doc_ids,
+            lexical_doc_ids,
             dense_doc_ids,
             k=self.config.search.rrf_k,
             top_k=self.config.search.rerank_top_k + len(name_matches),
